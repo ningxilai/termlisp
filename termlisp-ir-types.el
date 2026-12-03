@@ -63,23 +63,41 @@ Return the extended bindings."
   (tl-ir-infer-seq env (cdr expr) nil))
 
 (defun tl-infer-ir-Let (env expr)
-  "Infer `(Let ((NAME EXPR) ...) BODY...)'.
-During dictionary-passing elaboration a binding whose type generalizes
-with class constraints is recorded in `tl-elab-let-dicts' and bound
-polymorphically so its dictionary can be abstracted.  Everywhere else the
-value restriction decides, via `tl-ir-bind-let-binding'."
+  "Infer `(Let ((PATTERN EXPR) ...) BODY...)'.
+A binding's left-hand side is read as a pattern, exactly as a `lambda'
+parameter is: `(let (((Pair a b) V)) BODY)' destructures V.  A plain
+name keeps `let'-polymorphism under the value restriction; a compound
+pattern binds its variables monomorphically, just as the lambda
+parameters the evaluator lowers it to would.  During dictionary-passing
+elaboration a binding whose type generalizes with class constraints is
+recorded in `tl-elab-let-dicts' and bound polymorphically so its
+dictionary can be abstracted.  Everywhere else the value restriction
+decides, via `tl-ir-bind-let-binding'."
   (let ((b nil) (env2 env))
     (dolist (binding (nth 1 expr))
-      (let* ((name (car binding))
+      (let* ((pat (car binding))
              (tl-infer-constraints nil)
              (r (tl-infer (tl-zonk-env env b) (cadr binding)))
              (ty (tl-apply-bindings (car r) b)))
         (setq b (tl-compose-bindings b (cdr r)))
-        (setq env2
-              (tl-tenv-extend
-               env2
-               (list (cons name
-                           (tl-ir-bind-let-binding env binding ty b)))))))
+        (let* ((zenv (tl-zonk-env env b))
+               (pr (tl-infer-pattern zenv pat ty))
+               (locals (car pr))
+               (plain (and (symbolp pat)
+                           (not (eq pat '_))
+                           (not (tl-constructor-name-p zenv pat))))
+               (entries
+                (mapcar
+                 (lambda (cell)
+                   (cons (car cell)
+                         (if plain
+                             (tl-ir-bind-let-binding
+                              env binding
+                              (tl-apply-bindings (cdr cell) b) b)
+                           (tl-apply-bindings (cdr cell) b))))
+                 locals)))
+          (setq b (tl-compose-bindings b (cdr pr))
+                env2 (tl-tenv-extend env2 entries)))))
     (tl-ir-infer-seq env2 (cddr expr) b)))
 
 (defun tl-ir-bind-let-binding (env binding ty bindings)
@@ -104,7 +122,7 @@ solved against the bindings that produced them -- the same way
 `tl-infer-constant' closes a definition.  STRICT drops while elaborating,
 which has always swallowed an unsolved constraint there; letting it
 signal is the behavior `tl-infer-constant' shows for a definition."
-  (if (tl-syntactic-value-p (cadr binding))
+  (if (tl-syntactic-value-p (cadr binding) env)
       (tl-ir-generalize-binding env binding ty bindings (not tl-elab-active))
     ty))
 

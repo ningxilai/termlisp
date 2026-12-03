@@ -54,6 +54,8 @@
 Defined in `termlisp-load.el'; declared here so `termlisp-load-prelude'
 byte-compiles without a free-variable warning.")
 
+(declare-function termlisp--load-read-form "termlisp-load" (stream))
+
 (defconst termlisp--magic-string
   ";;; -*- lexical-binding: t; mode: scheme; -*-"
   "First-line magic string marking a term-lisp (.tls) source file.
@@ -103,6 +105,15 @@ part, so the line decides how the buffer looks and nothing else.")
 (defun tl-bind-params (params args base-env caller-env)
   "Extend BASE-ENV binding PARAMS to thunks of ARGS evaluated in CALLER-ENV."
   (tl-bind-param-thunks params (tl-make-arg-thunks args caller-env) base-env))
+
+(defun tl-compile-lambda-params (params env)
+  "Compile PARAMS as term-lisp patterns using the constructors of ENV.
+A bare symbol that names a nullary constructor is a constructor pattern,
+exactly as it is in a `define' clause."
+  (mapcar (lambda (p)
+            (tl-pattern-parse
+             p (lambda (s) (gethash s (tl-env-constructors env)))))
+          params))
 
 ;;; Clause selection -----------------------------------------------------
 
@@ -192,9 +203,17 @@ produces.  LABEL names the callee in the no-clause error."
     (let ((params (tl-closure-params fv)))
       (if (< (length arg-thunks) (length params))
           (tl-make-partial fv arg-thunks)
-        (list (tl-closure-body fv)
-              (tl-bind-param-thunks params arg-thunks (tl-closure-env fv))
-              (nthcdr (length params) arg-thunks)))))
+        (let ((m (tl-match-seq
+                  params
+                  (cl-subseq arg-thunks 0 (length params))
+                  nil (tl-match-ctx-for-eval))))
+          (unless m
+            (signal 'termlisp-eval-error
+                    (list (format "No matching clause for lambda %S"
+                                  (tl-closure-params fv)))))
+          (list (tl-closure-body fv)
+                (append (cdr m) (tl-closure-env fv))
+                (nthcdr (length params) arg-thunks))))))
    ((tl-function-p fv)
     (tl-apply-clauses (tl-function-clauses fv) arg-thunks label))
    ((and (symbolp fv)
@@ -225,10 +244,29 @@ result.  LABEL names the callee in errors."
 ;;; do-notation ----------------------------------------------------------
 
 (defun tl-do-has-dict-p (form)
-  "Non-nil if FORM is `(do DICT STMT...)' (explicit monad operand)."
+  "Non-nil if FORM is `(do DICT STMT...)' (explicit monad operand).
+A dictionary is a symbol naming a `MonadDict' and must be followed by at
+least one statement.  Everything else is the first statement of a
+type-directed block, so `(do (Just 1))' and `(do Nothing)' are blocks of
+one bare action rather than a dictionary with no body."
   (let ((second (cadr form)))
-    (not (or (and (consp second) (eq (cadr second) '<-))
-             (and (consp second) (eq (car second) 'return))))))
+    (and second (symbolp second) (consp (cddr form)))))
+
+(defun tl-do--finish (stmts dict)
+  "Return the final computation of STMTS, or signal when there is none.
+DICT, when non-nil, selects `monad-return' over the class-method
+`return'.  A final `(return e)' keeps its spelling; any other final
+statement is itself a computation of the monad and stands as written."
+  (when (null stmts)
+    (signal 'termlisp-eval-error '("do requires at least one statement")))
+  (let ((last (car (last stmts))))
+    (when (and (consp last) (eq (cadr last) '<-))
+      (signal 'termlisp-eval-error '("do cannot end with a binding")))
+    (if (and (consp last) (eq (car last) 'return))
+        (if dict
+            (list 'monad-return dict (cadr last))
+          (list 'return (cadr last)))
+      last)))
 
 (defun tl-seq-begin (forms)
   "Fold FORMS into a single expression using the strict `seq' builtin.
@@ -242,7 +280,7 @@ effects.  A single form is returned unchanged."
       acc)))
 
 (defun tl-let-check-form (form)
-  "Signal unless FORM is a well-shaped `(let ((NAME EXPR)...) BODY...)'.
+  "Signal unless FORM is a well-shaped `(let ((PATTERN EXPR)...) BODY...)'.
 The evaluator reaches a `let' through `tl-desugar-let'; inference no
 longer does, because it hands the bindings to `tl-infer-ir-Let' instead
 of wrapping them in a lambda.  Both ask the same questions of the same
@@ -260,10 +298,12 @@ used to raise a termlisp error."
       (signal 'termlisp-eval-error '("let requires a body")))))
 
 (defun tl-desugar-let (form)
-  "Desugar FORM `(let ((NAME EXPR)...) BODY...)' into an inline-lambda application.
-Bindings are sequential, so each EXPR is evaluated in the enclosing scope and
-the names are bound together, matching Scheme's `let'.  The body is an
-implicit `begin', returning its last expression.
+  "Desugar FORM `(let ((PATTERN EXPR)...) BODY...)' into an
+inline-lambda application.  Each PATTERN is read exactly as a lambda
+parameter, so a binding can destructure the value its EXPR produced.
+Bindings are parallel: each EXPR is evaluated in the enclosing scope and
+the patterns are bound together, matching Scheme's `let'.  The body is
+an implicit `begin', returning its last expression.
 
 This is the *evaluator's* lowering.  Inference does not come this way:
 it keeps the bindings as bindings so that `tl-infer-ir-Let' can quantify
@@ -291,14 +331,12 @@ type."
 (defun tl-desugar-do-method (form)
   "Desugar `(do STMT...)' to `bind'/`return' class-method calls.
 The monad type is left to inference; the elaborator inserts the resolved
-instance dictionary at each method call site."
+instance dictionary at each method call site.  The block's last statement
+is its result -- `(return e)' or any other action -- and earlier
+statements are bound and discarded."
   (let* ((stmts (cdr form))
-         (last (car (last stmts)))
          (init (butlast stmts))
-         (acc nil))
-    (unless (and (consp last) (eq (car last) 'return))
-      (signal 'termlisp-eval-error '("do block must end with (return e)")))
-    (setq acc (list 'return (cadr last)))
+         (acc (tl-do--finish stmts nil)))
     (dolist (stmt (reverse init))
       (if (and (consp stmt) (eq (cadr stmt) '<-))
           (setq acc (list 'bind (caddr stmt) (list 'lambda (list (car stmt)) acc)))
@@ -309,19 +347,15 @@ instance dictionary at each method call site."
   "Desugar `(do ...)' into nested bind/return calls.
 With an explicit dictionary, `(do DICT STMT...)' becomes
 monad-bind/monad-return calls; without one, `(do STMT...)' becomes
-class-method `bind'/`return' calls for type-directed elaboration.  Each STMT
-is `(NAME <- EXPR)' or a bare monadic expression; the block must end with
-`(return EXPR)'.  The block is desugared here so it may appear as a top-level
-or nested `do' form (handled in `tl-eval-top' and `tl-run')."
+class-method `bind'/`return' calls for type-directed elaboration.  Each
+STMT is `(NAME <- EXPR)' or a bare monadic expression; the last statement
+is the block's result and need not be `(return EXPR)'.  The block is
+desugared here so it may appear as a top-level or nested `do' form."
   (if (tl-do-has-dict-p form)
       (let* ((dict (cadr form))
              (stmts (cddr form))
-             (last (car (last stmts)))
              (init (butlast stmts))
-             (acc nil))
-        (unless (and (consp last) (eq (car last) 'return))
-          (signal 'termlisp-eval-error '("do block must end with (return e)")))
-        (setq acc (list 'monad-return dict (cadr last)))
+             (acc (tl-do--finish stmts dict)))
         (dolist (stmt (reverse init))
           (if (and (consp stmt) (eq (cadr stmt) '<-))
               (setq acc (list 'monad-bind dict (caddr stmt)
@@ -331,20 +365,161 @@ or nested `do' form (handled in `tl-eval-top' and `tl-run')."
         acc)
     (tl-desugar-do-method form)))
 
+;;; Monadic let (Lux-style) ---------------------------------------------
+
+;; Lux's monadic `let' puts the monad first and the bindings after it:
+;;
+;;     (let MONAD ((PATTERN EXPR) ...) BODY)
+;;
+;; The ordinary `let' puts a binding list where the monad goes, so the
+;; shape is unambiguous: a symbol in that position is the monad.  The
+;; bindings are sequential -- each EXPR sits inside the continuation of
+;; the ones before it and sees their names -- and BODY is itself a
+;; computation in MONAD, as in Lux: the innermost continuation returns
+;; it unchanged, with no implicit `monad-return'.  `_' discards a
+;; binding, a pattern destructures the value the action produced, and
+;; several body forms are an implicit `seq' of the last over the
+;; earlier ones, matching the ordinary `let'.  A binding is expanded
+;; through `monad-fmap' and `monad-conjoint' rather than a primitive
+;; bind: `conjoint (fmap (lambda (PATTERN) rest) expr)' is exactly the
+;; `each'/`conjoint' decomposition Lux's own macro performs.
+
+(defun tl-monad-let-p (form)
+  "Non-nil if FORM spells the monadic `let', `(let MONAD BINDINGS BODY)'."
+  (and (consp form)
+       (eq (car form) 'let)
+       (cadr form)
+       (symbolp (cadr form))))
+
+(defun tl-monad-let-check-form (form)
+  "Signal unless FORM is a well-shaped monadic let.
+A binding's left-hand side is a pattern, just as a `lambda' or `define'
+parameter is: `(let MONAD (((Pair a b) ACTION)) BODY)' destructures the
+value the action produces.  As with a `do' binding, the pattern matches
+the *unwrapped* value -- `(Just x)' is not a useful pattern here because
+the continuation receives the `x', not the `Just x'."
+  (let ((bindings (caddr form))
+        (body (cdddr form)))
+    (unless (listp bindings)
+      (signal 'termlisp-eval-error
+              '("monadic let requires a binding list")))
+    (dolist (b bindings)
+      (unless (and (consp b)
+                   (consp (cdr b)) (null (cddr b)))
+        (signal 'termlisp-eval-error
+                (list (format "Invalid monadic let binding: %S" b)))))
+    (unless body
+      (signal 'termlisp-eval-error '("monadic let requires a body")))))
+
+(defun tl-desugar-monad-let (form)
+  "Desugar `(let MONAD ((PATTERN EXPR)...) BODY...)' into fmap/conjoint calls.
+Each EXPR is evaluated inside the continuations of the bindings before
+it, so a later expression can use an earlier name.  BODY is a
+computation in MONAD and is returned as written; only the bindings are
+rewritten.  A binding becomes `conjoint (fmap (lambda (PATTERN) BODY) EXPR)',
+which is the `each'/`conjoint' decomposition Lux's own `let' uses --
+join and map rather than a primitive bind.  PATTERN is read exactly as
+a `lambda' parameter, and matches the value EXPR produces."
+  (tl-monad-let-check-form form)
+  (let ((monad (cadr form))
+        (bindings (caddr form))
+        (acc (tl-seq-begin (cdddr form))))
+    (dolist (b (reverse bindings))
+      (setq acc (list 'monad-conjoint monad
+                      (list 'monad-fmap monad
+                            (list 'lambda (list (car b)) acc)
+                            (cadr b)))))
+    acc))
+
+;;; Monadic verbs that need more than one dictionary instantiation ------
+;;
+;; `monad-deferred', `monad-and' and `monad-when' each use the monad at
+;; two different value types -- the before/after actions, the two halves
+;; of a pair, the test and the action.  A dictionary value records its
+;; operations at one instantiation, so an ordinary function taking that
+;; value as a parameter cannot use it at both.  Written as syntax, each
+;; expansion repeats the dictionary symbol at every use, and a
+;; generalized dictionary (see `tl-syntactic-value-p') may be
+;; instantiated afresh at each occurrence -- the same elaboration
+;; strategy Coalton uses for a constrained call site.
+
+(defun tl-monad-verb-check (form arity)
+  "Signal unless FORM has ARITY arguments after its head."
+  (unless (= (length (cdr form)) arity)
+    (signal 'termlisp-eval-error
+            (list (format "%s takes %d argument%s"
+                          (car form) arity (if (= arity 1) "" "s"))))))
+
+(defun tl-desugar-monad-deferred (form)
+  "Expand `(monad-deferred MONAD BEFORE AFTER)' into a monadic `let'.
+BEFORE's value is kept and AFTER runs for its effect; the two may have
+different value types because each uses the dictionary separately."
+  (tl-monad-verb-check form 3)
+  (let ((monad (nth 1 form))
+        (before (nth 2 form))
+        (after (nth 3 form))
+        (it (gensym "deferred")))
+    (tl-desugar-monad-let
+     (list 'let monad
+           (list (list it before) (list '_ after))
+           (list 'monad-return monad it)))))
+
+(defun tl-desugar-monad-and (form)
+  "Expand `(monad-and MONAD THIS THAT)' into a monadic `let'.
+The two actions may have different value types; the result pairs them."
+  (tl-monad-verb-check form 3)
+  (let ((monad (nth 1 form))
+        (this (nth 2 form))
+        (that (nth 3 form))
+        (a (gensym "this"))
+        (b (gensym "that")))
+    (tl-desugar-monad-let
+     (list 'let monad
+           (list (list a this) (list b that))
+           (list 'monad-return monad (list 'Pair a b))))))
+
+(defun tl-desugar-monad-when (form)
+  "Expand `(monad-when MONAD TEST ACTION)' into a monadic `let'.
+TEST is bound and ACTION runs only when it is `True'.  The action's
+value is discarded and the result is `Unit' in MONAD, so the test and
+the action may have different value types."
+  (tl-monad-verb-check form 3)
+  (let ((monad (nth 1 form))
+        (test (nth 2 form))
+        (action (nth 3 form))
+        (b (gensym "test"))
+        (ignored (gensym "ignored")))
+    (tl-desugar-monad-let
+     (list 'let monad
+           (list (list b test))
+           (list 'if b
+                 (list 'monad-bind monad action
+                       (list 'lambda (list ignored)
+                             (list 'monad-return monad 'Unit)))
+                 (list 'monad-return monad 'Unit))))))
+
 (defun tl-reduce--term (term)
-  "Rewrite the `list' and `do' forms in TERM the way inference reads them.
-Both are forms inference expands before it types them -- `list' into
-constructor applications, `do' into its `bind'/`return' calls -- and a
-reduction whose type side sees one spelling while the graph is built
-from another would be answering about two different terms.  `let' and
-`lambda' are left alone: inference keeps `let' as a binding, and
-neither it nor a lambda is an application any rewrite rule of this
-environment speaks about, so they stand in the term as written."
+  "Rewrite the `list', `do' and monadic `let' forms in TERM.
+All three are forms inference expands before it types them -- `list'
+into constructor applications, `do' into its `bind'/`return' calls,
+and the monadic `let' into `monad-bind' calls -- and a reduction whose
+type side sees one spelling while the graph is built from another would
+be answering about two different terms.  An ordinary `let' and `lambda'
+are left alone: inference keeps `let' as a binding, and neither it nor
+a lambda is an application any rewrite rule of this environment speaks
+about, so they stand in the term as written."
   (cl-labels ((walk (x)
                 (cond
                  ((atom x) x)
                  ((eq (car x) 'list) (walk (tl-desugar-list x)))
                  ((eq (car x) 'do) (walk (tl-desugar-do x)))
+                 ((eq (car x) 'monad-deferred)
+                  (walk (tl-desugar-monad-deferred x)))
+                 ((eq (car x) 'monad-and)
+                  (walk (tl-desugar-monad-and x)))
+                 ((eq (car x) 'monad-when)
+                  (walk (tl-desugar-monad-when x)))
+                 ((tl-monad-let-p x) (walk (tl-desugar-monad-let x)))
                  (t (cons (walk (car x)) (walk (cdr x)))))))
     (walk term)))
 
@@ -419,7 +594,10 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
               (cond
                ((and (consp head) (eq (car head) 'lambda))
                 (let ((step (tl-apply-step
-                             (tl-make-closure (cadr head) (caddr head) cenv)
+                             (tl-make-closure
+                              (tl-compile-lambda-params
+                               (cadr head) termlisp--current-env)
+                              (caddr head) cenv)
                              args cenv "lambda")))
                   (if (tl-partial-p step)
                       (setq value step mode 'ret)
@@ -427,12 +605,23 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                       (push (list 'apply (caddr step)) kont))
                     (setq control (car step) cenv (cadr step)))))
                ((eq head 'lambda)
-                (setq value (tl-make-closure (cadr control) (caddr control) cenv)
+                (setq value (tl-make-closure
+                             (tl-compile-lambda-params
+                              (cadr control) termlisp--current-env)
+                             (caddr control) cenv)
                       mode 'ret))
                ((eq head 'do)
                 (setq control (tl-desugar-do control)))
+               ((eq head 'monad-deferred)
+                (setq control (tl-desugar-monad-deferred control)))
+               ((eq head 'monad-and)
+                (setq control (tl-desugar-monad-and control)))
+               ((eq head 'monad-when)
+                (setq control (tl-desugar-monad-when control)))
                ((eq head 'let)
-                (setq control (tl-desugar-let control)))
+                (setq control (if (tl-monad-let-p control)
+                                  (tl-desugar-monad-let control)
+                                (tl-desugar-let control))))
                ((eq head 'list)
                 (setq control (tl-desugar-list control)))
                ((eq head 'reduce)
@@ -818,13 +1007,14 @@ constructor argument types are parsed and their schemes registered."
    ((and (consp form) (eq (car form) 'datatype-extension))
     (tl-eval-datatype-extension env form))
    ((and (consp form) (eq (car form) ':)) nil)
-   ((and (consp form) (eq (car form) 'do)) (tl-run (tl-desugar-do form) nil))
    (t (tl-run form nil))))
 
 (defun termlisp-eval-form (form &optional env)
   "Evaluate a single already-read term-lisp FORM in ENV.
-Handles top-level `do' desugaring like `termlisp-eval', and honors the
-`:type-check' and `:elaborate' options of ENV."
+Honors the `:type-check' and `:elaborate' options of ENV.  `do' blocks
+are desugared by the checker and elaborator at every depth, and by the
+evaluator when no checker runs; the special case for a top-level `do'
+is therefore not needed."
   (let* ((env (or env (termlisp-make-env)))
          (termlisp--current-env env)
          ;; Type-level reduction runs against this env, so that a
@@ -833,10 +1023,7 @@ Handles top-level `do' desugaring like `termlisp-eval', and honors the
          ;; structural -- which is exactly what ordinary Hindley-Milner
          ;; checking, with nothing to unfold, wants.
          (tl-nbe-reduce-env env)
-         (tl-infer-holes nil)
-         (form (if (and (consp form) (eq (car form) 'do))
-                   (tl-desugar-do form)
-                 form)))
+         (tl-infer-holes nil))
     (if (tl-env-option env :elaborate)
         (setq form (tl-elaborate-form env form))
       (when (and (tl-env-option env :type-check)
@@ -878,12 +1065,11 @@ has run.  ENV defaults to a fresh environment."
 (defun termlisp-eval (string &optional env)
   "Parse and evaluate STRING in ENV (creating a fresh env if nil).
 
-A top-level `do' is desugared before inference/elaboration so that a
-type-directed `(do ...)' exposes its `bind'/`return' class-method calls to
-the elaborator.  A `do' nested inside a larger expression is instead
-desugared at evaluation time by `tl-run' and is therefore not elaborated:
-nested type-directed `do' (without an explicit monad operand) remains a
-known limitation."
+`do' blocks at any depth are desugared before elaboration, so a
+type-directed `(do ...)' exposes its `bind'/`return' class-method calls
+to the elaborator wherever it appears.  A type-directed block still needs
+`:elaborate' (rather than `:type-check' alone) to run, because that is
+what inserts its dictionaries; an explicit `(do DICT ...)' does not."
   (termlisp--eval-forms (termlisp-parse string) env))
 
 (defun termlisp-eval-submission (string &optional env)
@@ -949,7 +1135,8 @@ the environment and installs nothing."
              (tl-infer-forward-order nil)
              (tl-infer-forward-regen (or tl-infer-forward-regen
                                          (make-hash-table :test #'eq))))
-         (load (expand-file-name file) nil t)
+         (let ((load-read-function #'termlisp--load-read-form))
+           (load (expand-file-name file) nil t))
          ;; The file is one batch, so a use made of a forward name before
          ;; its definition was read can now be told what it really was.
          (tl-forward--link)
@@ -988,7 +1175,8 @@ failure installs nothing."
              (tl-infer-forward-order nil)
              (tl-infer-forward-regen (or tl-infer-forward-regen
                                          (make-hash-table :test #'eq))))
-         (load file nil t)
+         (let ((load-read-function #'termlisp--load-read-form))
+           (load file nil t))
          ;; The file is one batch: a use made of a forward name before
          ;; its definition was read can now be told what it really was.
          ;; The prelude has such uses -- the State functions -- and the

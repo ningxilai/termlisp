@@ -166,7 +166,7 @@ renames such variables for exactly that reason.
 ### Top-level forms
 
 The evaluator dispatches top-level forms in `tl-eval-top`
-(`termlisp-eval.el:620`):
+(`termlisp-eval.el:1000`):
 
 | form | meaning |
 |---|---|
@@ -198,7 +198,7 @@ neither, `:` evaluates to `nil` and nothing is checked.
 `tl-elaborate-form` (`termlisp-elaborate.el:187-188`) does handle them,
 and so are constrained `define`s — `:elaborate` is what turns a method
 call site into a dictionary lookup. But `tl-typecheck-form`
-(`termlisp-types.el:2174-2175`) handles them too, so `:type-check` alone
+(`termlisp-types.el:2346-2347`) handles them too, so `:type-check` alone
 will parse and register them. With *neither* flag set they do not fail;
 they fall through to the expression branch and come back as an inert
 list, silently.
@@ -210,8 +210,8 @@ the options (see [Holes](#holes)).
 Finally, **one input is one unit.** A `define` may mention a name
 declared by a *later* form in the same string, file or REPL submission —
 `termlisp-eval` collects the forward names first
-(`termlisp-eval.el:678`), and so does the checker
-(`termlisp-types.el:1209`). Order within a file therefore does not have
+(`termlisp-eval.el:1051`), and so does the checker
+(`termlisp-types.el:2355`). Order within a file therefore does not have
 to be topological, and a signature may follow the definition it
 describes. When the unit ends, every use made of a forward name is
 linked to the definition it waited for: each use sees the scheme's real
@@ -250,17 +250,43 @@ keeps straight. Ordinary datatypes are untouched by any of this:
 
 ### Expressions
 
-Application is the ordinary `(f a b)`. Beyond it there are six forms,
-all handled by `tl-run` (`termlisp-eval.el:301`):
+Application is the ordinary `(f a b)`. Beyond it there are seven forms,
+all handled by `tl-run` (`termlisp-eval.el:561`):
 
 | form | meaning |
 |---|---|
-| `(lambda (x y) BODY)` | a function |
-| `(let ((x V) (y V)) BODY)` | **parallel** bindings, then `BODY` |
-| `(do (x <- EXPR) ... (return EXPR))` | monadic sequencing |
+| `(lambda (PAT ...) BODY)` | a function; each parameter is a pattern |
+| `(let ((PATTERN V) ...) BODY)` | **parallel** bindings, then `BODY` |
+| `(let MONAD ((PATTERN E) ...) BODY)` | **sequential** monadic bindings, then a monadic `BODY` |
+| `(do (x <- EXPR) ... EXPR)` | monadic sequencing; a final `(return EXPR)` is optional |
 | `(list a b c)` | sugar for `(Cons a (Cons b (Cons c Nil)))` |
 | `(reduce TERM)` | unfold `TERM` under the environment's rewrite rules — the term is read as a term, not evaluated |
 | `(if COND A B)` | not a form — `if` is an ordinary multi-clause function |
+
+A `lambda` reads its parameters exactly as a `define` reads its clause
+parameters, so a parameter can destructure its argument:
+
+```lisp
+((lambda ((Just x)) (+ x 1)) (Just 2))        ; 3
+((lambda ((Pair x y)) (Pair y x)) (Pair 1 2)) ; (Pair 2 1)
+((lambda (Nothing) 0) Nothing)                ; 0
+```
+
+A parameter pattern that does not match its argument is a runtime
+`No matching clause` error, just as a non-matching `define` clause is.
+
+An ordinary `let` reads its binding names the same way, so a binding can
+destructure the value on its right:
+
+```lisp
+(let (((Pair x y) (Pair 1 2))) (Pair y x))   ; (Pair 2 1)
+(let (((Just n) (Just 41))) (+ n 1))         ; 42
+(let ((_ (Pair 1 2))) 0)                     ; 0
+```
+
+A plain name still keeps let-polymorphism under the value restriction; a
+compound pattern binds its variables monomorphically, exactly as the
+lambda parameters the evaluator lowers it to would.
 
 **`let` bindings do not see each other.** They are all evaluated outside
 the new scope, so the second binding cannot use the first:
@@ -273,21 +299,105 @@ the new scope, so the second binding cannot use the first:
 Write a `let` per step if you need sequencing, or use `do`. `BODY` may
 contain several expressions; the last one is the value.
 
-**`do` needs the checker.** Every step is `(NAME <- EXPR)`, the block must
-end with `(return EXPR)`, and it runs under `:elaborate` so the monad
-dictionary can be inferred from the steps:
+**`do` and the monad dictionary.** Every step is `(NAME <- EXPR)` or a
+bare action, and the last statement is the block's result — `(return
+EXPR)` is optional:
 
 ```lisp
 (do (x <- (Just 1)) (y <- (Just 2)) (return (+ x y)))   ; (Just 3)
-(do (x <- (Just 1)) (y <- Nothing)   (return (+ x y)))  ; Nothing
+(do (x <- (Just 1)) (Just (+ x 1)))                     ; (Just 2)
+(do Nothing)                                            ; Nothing
 ```
 
-A `do` that does not end in `(return …)` signals
-`do block must end with (return e)`, and steps drawn from two different
-monads report `Cannot apply …`. Only a **top-level** `do` is desugared
-before checking (`termlisp-eval.el:646`); a nested `do` is desugared at
-evaluation time and is explicitly not elaborated — a known limitation
-recorded at `termlisp-eval.el:668`.
+A type-directed `do` with bindings runs under `:elaborate` so the monad
+dictionary can be inferred from the steps; an explicit
+`(do DICT …)` needs neither `:type-check` nor `:elaborate`. Steps drawn
+from two different monads report `Cannot apply …`. A `do` is desugared
+at every depth — inside a `define` body, a lambda, or another `do` — by
+the checker and elaborator, so a nested type-directed `do` is
+elaborated exactly like a top-level one. A block with no statements, or
+one that ends in `(NAME <- EXPR)`, is rejected. The bound actions need
+not share a value type: a top-level dictionary such as `MaybeDict` is
+generalized and every occurrence of the symbol is instantiated afresh,
+so `(do MaybeDict (x <- (Just 1)) (y <- (Just "s")) (return y))` is
+`(Just s)`.
+
+**Lux-style monadic `let`.** Lux's monadic `let` puts the monad first and
+the bindings after it, and termlisp reads the same shape:
+
+```lisp
+(let MaybeDict ((x (Just 1)) (y (Just 2)))
+  (monad-return MaybeDict (+ x y)))     ; (Just 3)
+
+(let ListDict ((x (Cons 1 (Cons 2 Nil))) (y (Cons 10 Nil)))
+  (monad-return ListDict (+ x y)))      ; (Cons 11 (Cons 12 Nil))
+```
+
+The shape is unmistakable because the ordinary `let` has a binding list
+where this one has a symbol. The bindings are **sequential**: each right
+hand side is inside the continuations of the ones before it, so it can
+use their names. A binding's left-hand side is a pattern, exactly as a
+`lambda` parameter is; it destructures the value the action produced.
+`_` discards a binding, and `BODY` is itself a computation in `MONAD` —
+there is no implicit `monad-return`, so the body ends with one (or with
+any other action) exactly as in Lux. The monad argument must be a symbol
+naming a `MonadDict`; each binding is desugared to `conjoint (fmap
+(lambda (PATTERN) REST) EXPR)` — Lux's `each`/`conjoint` decomposition
+rather than a primitive bind — so it typechecks under `:type-check`,
+`:elaborate`, or both.
+
+```lisp
+(let MaybeDict (((Pair a b) (Just (Pair 1 2))))
+  (monad-return MaybeDict b))              ; (Just 2)
+```
+
+As with a `do` binding, the pattern matches the **unwrapped** value: the
+continuation receives the `x` inside `(Just x)`, not the `(Just x)`
+itself, so `(Just x)` is not a useful pattern in that position.
+
+Lux's other monadic verbs take the dictionary explicitly; termlisp's
+arguments are lazy, so an action argument is not run before the verb
+chooses to run it:
+
+| form | meaning |
+|---|---|
+| `(monad-then MONAD F)` | `\m. monad-conjoint MONAD (monad-fmap MONAD F m)` |
+| `(monad-deferred MONAD A B)` | run `A`, then `B`, and keep `A`'s value |
+| `(monad-if MONAD TEST THEN ELSE)` | bind `TEST`, then choose `THEN` or `ELSE` |
+| `(monad-and MONAD A B)` | run both and return `(Pair a b)` |
+| `(monad-when MONAD TEST ACTION)` | bind `TEST`; run `ACTION` only when it is `True`; return `Unit` |
+
+```lisp
+(monad-if MaybeDict (Just True) (Just 1) (Just 2))   ; (Just 1)
+(monad-and MaybeDict (Just 1) (Just 2))              ; (Just (Pair 1 2))
+(monad-and MaybeDict (Just 1) Nothing)               ; Nothing
+(monad-when MaybeDict (Just True) (Just "ok"))       ; (Just Unit)
+(monad-when MaybeDict Nothing (Just "ok"))           ; Nothing
+```
+
+`monad-deferred`, `monad-and` and `monad-when` each use the monad at two
+different value types, so they are **syntax**, like `do` and the monadic
+`let`; every other verb is an ordinary function. Their expansion repeats
+the dictionary symbol at each use, and a dictionary defined at top level
+is generalized, so each occurrence is instantiated on its own. The bound
+actions therefore need not share a value type:
+
+```lisp
+(let MaybeDict ((x (Just 1)) (y (Just "s")))
+  (monad-return MaybeDict y))                        ; (Just s)
+
+(monad-and MaybeDict (Just 1) (Just "s"))            ; (Just (Pair 1 s))
+(monad-deferred MaybeDict (Just 1) (Just "s"))       ; (Just 1)
+(monad-when MaybeDict (Just True) (Just "s"))        ; (Just Unit)
+```
+
+This works because a dictionary value is now a syntactic value (a
+constructor applied only to values) for the value restriction: building
+the record runs nothing, so its type variables are generalized and each
+use may instantiate them afresh. A dictionary held in a local binding
+that did not generalize is still one value at one instantiation; define
+it at top level, or bind it with a syntactic value, when one expression
+needs it at two types.
 
 **There is no `quote`.** `'foo` reads as `(quote foo)` and comes back as
 that two-element list, not as the symbol `foo`:
@@ -302,18 +412,31 @@ that two-element list, not as the symbol `foo`:
 `termlisp-load` — the path `termlisp-load-prelude` and the library use —
 reads a file and evaluates each top-level form as **elisp**. That works
 for the forms it defines macros for: `datatype`, `define`, `rewrite`,
-`reduce`, `class`, `instance` and `:` (`termlisp-load.el:35`). The two
-it does not define a macro for will fail in a `.tls` file with
-`Symbol's function definition is void`:
+`reduce`, `do`, `class`, `instance` and `:`. The forms it does not
+define a macro for will fail in a `.tls` file:
 
 ```lisp
 (datatype-extension Expr (Add Expr Expr))   ; void: datatype-extension
-(do (x <- (Just 1)) (return x))             ; void: do
 ```
 
-They are fine everywhere else — the REPL, `termlisp-eval-file` and
-`termlisp-eval` all go through the reader instead. If you need either at
-the top level of a file, evaluate it through `termlisp-eval-file`.
+A top-level `do` works because `termlisp-load` has a `do` macro that
+quotes the block — its `<-` and `return` spelling is term-lisp syntax —
+for the term-lisp evaluator, just as the declaration macros quote their
+arguments.
+
+A top-level monadic `let`, and an ordinary `let` that destructures, also
+work, but not through a macro: `let` is an elisp special form, so no
+macro can claim it. `termlisp-load` binds `load-read-function` while it
+reads the file and hands the unambiguous term-lisp shapes to the
+term-lisp evaluator: `(let MONAD ...)` (a symbol where an ordinary
+`let` has a binding list) and `(let ((PATTERN V) ...) ...)` when a
+binding's left side is not a plain name. An ordinary
+`(let ((x 1)) ...)` is still read as elisp.
+
+The remaining forms are fine everywhere else — the REPL,
+`termlisp-eval-file` and `termlisp-eval` all go through the reader
+instead. If you need one at the top level of a file, evaluate it through
+`termlisp-eval-file`.
 
 The same caveat reaches `provide` and `require`: they are termlisp
 builtins, and a top-level `(provide "name")` in a file loaded by
@@ -323,12 +446,13 @@ the builtin route — which is also what `load` inside termlisp uses, so
 `require` and the REPL banner see it either way a program loads.
 
 A termlisp program does not go through `termlisp-load` at all: the
-`load` builtin reads its file with the termlisp reader, so both of
-these forms load from inside termlisp — an extension of a
-`(datatype open ...)` and a top-level `do`, in checked and unchecked
-environments alike. That path also journalled each load — with the
-feature `provide` stamped on it, if the file named itself — which is
-what the `remove` builtin restores and the `require` builtin reads.
+`load` builtin reads its file with the termlisp reader, so a
+`datatype-extension` and a top-level monadic `let` load from inside
+termlisp — in checked and unchecked environments alike (a top-level
+monadic `let` now also works through `termlisp-load`, as above). That
+path also journalled each load — with the feature `provide` stamped on
+it, if the file named itself — which is what the `remove` builtin
+restores and the `require` builtin reads.
 
 ### Patterns
 
@@ -590,8 +714,8 @@ runs instead of the plain checker.
 Two rows deserve more than the table gives them.
 
 **`:occurs-check` is off by default, everywhere.** It is read by the plain
-typechecker (`termlisp-types.el:2049`, `:2149`) as well as the elaborator
-(`termlisp-elaborate.el:178`), so it is not something elaboration does —
+typechecker (`termlisp-types.el:2178`, `:2321`) as well as the elaborator
+(`termlisp-elaborate.el:191`), so it is not something elaboration does —
 it gates `Infinite type: %S unifies with %S` for whatever checker is
 running. Turn it on when you suspect a type is looping back on itself;
 leave it off when a program that should be fine is failing with that
@@ -870,7 +994,8 @@ rows, and the `eval` rows are `termlisp-eval-error`.
 | eval | `TGR fuel exhausted` | `(reduce (spin Zero))` with `:fuel 30` — the graph rewriter's step budget |
 | eval | `Cannot extend non-open datatype Bool` | `(datatype-extension Bool (Meh))` |
 | eval | `Division by zero` | `(/ 1 0)` |
-| eval | `do block must end with (return e)` | a `do` whose last step is not `(return …)` |
+| eval | `do requires at least one statement` | `(do)` |
+| eval | `do cannot end with a binding` | `(do (x <- (Just 1)))` |
 | eval | `<<loop>> detected while forcing a thunk` | a thunk that forces itself |
 | builtins | `+ expects 2 arguments, got 3` | wrong arity on a primitive — `termlisp-type-error`, raised at *runtime* |
 

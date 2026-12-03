@@ -237,5 +237,20 @@ spelling of the conversion turned into a gap."
       (should rule)
       (should (eq (car v) 'preserved)))))
 
+(ert-deftest tl-patterns-bound-names-read-a-pattern ()
+  "The free-name walker reads a pattern's binders, not its raw head.
+A `lambda' or `let' parameter may destructure, so the names it
+introduces are the pattern's variables; a nullary constructor and `_'
+bind nothing."
+  (let ((env (termlisp-load-prelude (termlisp-make-env))))
+    (should (equal (sort (tl-pattern-bound-names env '(Pair a b))
+                         #'string<)
+                   '(a b)))
+    (should-not (tl-pattern-bound-names env 'Nothing))
+    (should-not (tl-pattern-bound-names env '_))
+    (should (equal (tl-patterns-bound-names
+                    env '((Pair a b) Nothing _ c))
+                   '(a b c)))))
+
 (provide 'preserve-test)
 ;;; preserve-test.el ends here

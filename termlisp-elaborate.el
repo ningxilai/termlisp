@@ -33,6 +33,11 @@
 
 (declare-function tl-desugar-do "termlisp-eval" (form))
 (declare-function tl-desugar-let "termlisp-eval" (form))
+(declare-function tl-monad-let-p "termlisp-eval" (form))
+(declare-function tl-desugar-monad-let "termlisp-eval" (form))
+(declare-function tl-desugar-monad-deferred "termlisp-eval" (form))
+(declare-function tl-desugar-monad-and "termlisp-eval" (form))
+(declare-function tl-desugar-monad-when "termlisp-eval" (form))
 (declare-function tl-rewrite-desugar "termlisp-eval" (env form))
 
 (defun tl-instance-dict-term (env inst sub)
@@ -168,6 +173,14 @@ with the program."
    ((atom form) form)
    ((and (consp form) (eq (car form) 'do))
     (tl-desugar-do-tree (tl-desugar-do form)))
+   ((and (consp form) (eq (car form) 'monad-deferred))
+    (tl-desugar-do-tree (tl-desugar-monad-deferred form)))
+   ((and (consp form) (eq (car form) 'monad-and))
+    (tl-desugar-do-tree (tl-desugar-monad-and form)))
+   ((and (consp form) (eq (car form) 'monad-when))
+    (tl-desugar-do-tree (tl-desugar-monad-when form)))
+   ((tl-monad-let-p form)
+    (tl-desugar-do-tree (tl-desugar-monad-let form)))
    (t (cons (tl-desugar-do-tree (car form))
             (tl-desugar-do-tree (cdr form))))))
 

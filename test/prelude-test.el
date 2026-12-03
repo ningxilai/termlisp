@@ -44,6 +44,8 @@
 (tl-test-eval tl-prelude-monad-bind-nothing "(monad-bind MaybeDict Nothing maybe-return)" "Nothing")
 (tl-test-eval tl-prelude-monad-bind-list "(monad-bind ListDict (Cons 1 Nil) list-return)" "(Cons 1 Nil)")
 (tl-test-eval tl-prelude-monad-fmap-maybe "(monad-fmap MaybeDict (lambda (x) (+ x 1)) (Just 4))" "(Just 5)")
+(tl-test-eval tl-prelude-monad-conjoint-maybe "(monad-conjoint MaybeDict (Just (Just 5)))" "(Just 5)")
+(tl-test-eval tl-prelude-monad-conjoint-list "(monad-conjoint ListDict (Cons (Cons 1 Nil) (Cons (Cons 2 Nil) Nil)))" "(Cons 1 (Cons 2 Nil))")
 (tl-test-eval tl-prelude-state-return "((state-return 1) 5)" "(Pair 1 5)")
 (tl-test-eval tl-prelude-state-get "((state-get) 5)" "(Pair 5 5)")
 (tl-test-eval tl-prelude-state-put "((state-put 9) 5)" "(Pair Unit 9)")
@@ -324,8 +326,189 @@
 (tl-test-eval tl-do-list-do "(do (x <- (Cons 1 (Cons 2 Nil))) (return (* x 10)))" "(Cons 10 (Cons 20 Nil))" '(:elaborate t))
 (tl-test-eval tl-do-three-bind-do "(do (x <- (Just 1)) (y <- (Just 2)) (z <- (Just 3)) (return (+ (+ x y) z)))" "(Just 6)" '(:elaborate t))
 (tl-test-eval tl-do-nested-do-in-lambda "(define (twice m) (do (x <- m) (y <- m) (return (Pair x y)))) (twice (Just 1))" "(Just (Pair 1 1))" '(:elaborate t))
+;; The last statement is the block's result whether or not it is a
+;; `(return …)', and a block may hold a single bare action.
+(tl-test-eval tl-do-bare-final-action
+  "(do (x <- (Just 1)) (Just (+ x 1)))" "(Just 2)" '(:elaborate t))
+(tl-test-eval tl-do-bare-single-action
+  "(do (Just 1))" "(Just 1)" '(:elaborate t))
+(tl-test-eval tl-do-bare-nothing
+  "(do Nothing)" "Nothing" '(:elaborate t))
+(tl-test-eval tl-do-explicit-dict-bare-final
+  "(do MaybeDict (x <- (Just 1)) (Just (+ x 1)))" "(Just 2)")
+(tl-test-eval tl-do-explicit-dict-mixed-value-types
+  "(do MaybeDict (x <- (Just 1)) (y <- (Just \"s\")) (return (Pair x y)))"
+  "(Just (Pair 1 s))")
+;; A nested `do' is desugared before elaboration at every depth, not just
+;; at top level.
+(tl-test-eval tl-do-nested-do-inside-do
+  "(do (x <- (Just 1)) (Just (do (y <- (Just x)) (Just (+ y 1)))))"
+  "(Just (Just 2))" '(:elaborate t))
+(tl-test-eval tl-do-nested-do-inside-lambda
+  "(fmap (lambda (x) (do (y <- (Just x)) (Just (+ y 1)))) (Just 1))"
+  "(Just (Just 2))" '(:elaborate t))
+(tl-test-reject tl-do-needs-a-statement
+  "(do)" "do requires at least one statement")
+(tl-test-reject tl-do-cannot-end-with-a-binding
+  "(do (x <- (Just 1)))" "do cannot end with a binding")
 (tl-test-eval tl-do-fmap "(fmap (lambda (x) (+ x 1)) (Just 4))" "(Just 5)" '(:elaborate t))
 (tl-test-eval tl-do-num-add "(num-add 1 2)" "3" '(:elaborate t))
+
+;;; Ordinary let: pattern bindings
+
+;; The ordinary `let' reads a binding's left-hand side as a pattern, just
+;; as a `lambda' parameter or a `define' clause does.  A plain name keeps
+;; let-polymorphism under the value restriction; a compound pattern binds
+;; its variables monomorphically, like the lambda parameters the evaluator
+;; lowers it to.
+
+(tl-test-eval tl-let-pattern-pair
+  "(let (((Pair a b) (Pair 1 2))) (Pair b a))"
+  "(Pair 2 1)" '(:type-check t :elaborate t))
+(tl-test-eval tl-let-pattern-constructor
+  "(let (((Just x) (Just 1))) (+ x 1))"
+  "2" '(:type-check t :elaborate t))
+(tl-test-eval tl-let-pattern-two-bindings
+  "(let (((Pair a b) (Pair 1 2)) ((Pair c d) (Pair 3 4))) (Pair a c))"
+  "(Pair 1 3)" '(:type-check t :elaborate t))
+(tl-test-eval tl-let-pattern-discard
+  "(let ((_ (Pair 1 2))) 0)"
+  "0" '(:type-check t :elaborate t))
+(tl-test-eval tl-let-pattern-nullary-constructor
+  "(let ((Nothing Nothing)) 0)"
+  "0" '(:type-check t :elaborate t))
+(tl-test-eval tl-let-pattern-nested
+  "(let (((Pair a b) (Pair 1 2))) (let (((Pair c d) (Pair 3 4))) (+ c d)))"
+  "7" '(:type-check t :elaborate t))
+(tl-test-reject tl-let-pattern-bindings-stay-parallel
+  "(let (((Pair a b) (Pair 1 2)) ((Pair c d) (Pair a b))) c)"
+  "Unknown symbol" '(:type-check t :elaborate t))
+(tl-test-reject tl-let-pattern-must-match
+  "(let (((Just x) Nothing)) x)"
+  "No matching clause for lambda" nil)
+
+;;; Lux-style monadic let
+
+;; `(let MONAD ((PATTERN EXPR) ...) BODY)' is Lux's monadic let: the monad
+;; comes first, the bindings follow, and BODY is itself a computation in
+;; MONAD.  Unlike the ordinary `let', whose bindings are parallel, each
+;; EXPR here is inside the continuations of the bindings before it.  A
+;; binding's PATTERN destructures the value the action produced, exactly
+;; as a `lambda' parameter does.
+
+(tl-test-eval tl-monad-let-two-binds
+  "(let MaybeDict ((x (Just 1)) (y (Just 2))) (monad-return MaybeDict (+ x y)))"
+  "(Just 3)" '(:elaborate t))
+(tl-test-eval tl-monad-let-maybe-failure
+  "(let MaybeDict ((x (Just 1)) (y Nothing)) (monad-return MaybeDict (+ x y)))"
+  "Nothing" '(:elaborate t))
+(tl-test-eval tl-monad-let-list
+  "(let ListDict ((x (Cons 1 (Cons 2 Nil))) (y (Cons 10 (Cons 20 Nil)))) (monad-return ListDict (+ x y)))"
+  "(Cons 11 (Cons 21 (Cons 12 (Cons 22 Nil))))" '(:elaborate t))
+(tl-test-eval tl-monad-let-discard
+  "(let MaybeDict ((_ (Just 1)) (x (Just 2))) (monad-return MaybeDict x))"
+  "(Just 2)" '(:elaborate t))
+(tl-test-eval tl-monad-let-body-is-monadic
+  "(let MaybeDict ((x (Just 1))) (Just (+ x 1)))"
+  "(Just 2)" '(:elaborate t))
+(tl-test-eval tl-monad-let-empty-bindings
+  "(let MaybeDict () (Just 1))"
+  "(Just 1)" '(:elaborate t))
+(tl-test-eval tl-monad-let-empty-ordinary-let-stays-ordinary
+  "(let () (+ 1 2))"
+  "3" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-let-sequential
+  "(let MaybeDict ((x (Just 1)) (y (Just (+ x 1)))) (monad-return MaybeDict y))"
+  "(Just 2)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-let-mixed-value-types
+  "(let MaybeDict ((x (Just 1)) (y (Just \"s\"))) (monad-return MaybeDict y))"
+  "(Just s)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-let-mixed-value-types-keeps-both
+  "(let MaybeDict ((x (Just 1)) (y (Just \"s\"))) (monad-return MaybeDict (Pair x y)))"
+  "(Just (Pair 1 s))" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-let-typechecked
+  "(let MaybeDict ((x (Just 1)) (y (Just 2))) (monad-return MaybeDict (+ x y)))"
+  "(Just 3)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-let-nested
+  "(let MaybeDict ((x (let MaybeDict ((y (Just 1))) (Just (+ y 1))))) (monad-return MaybeDict (* x 2)))"
+  "(Just 4)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-let-inside-do
+  "(do (a <- (let MaybeDict ((x (Just 2))) (Just (* x 10)))) (return (+ a 1)))"
+  "(Just 21)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-let-state
+  "((run-state (let StateDict ((x (state-get))) (state-return (+ x 1)))) 41)"
+  "(Pair 42 41)" '(:type-check t :elaborate t))
+(tl-test-sub tl-monad-let-in-define
+  "(define (calc n)
+     (let MaybeDict ((x (Just n)) (y (Just (+ x 1))))
+       (monad-return MaybeDict y)))"
+  "(calc 4)" "(Just 5)" '(:type-check t :elaborate t))
+(tl-test-reject tl-monad-let-mixed-monads
+  "(let MaybeDict ((x (Cons 1 Nil))) (monad-return MaybeDict x))"
+  "Cannot apply monad-fmap" '(:type-check t))
+(tl-test-reject tl-monad-let-body-must-be-monadic
+  "(let MaybeDict ((x (Just 1))) (+ x 1))"
+  "Cannot apply monad-conjoint" '(:type-check t))
+(tl-test-reject tl-monad-let-later-name-not-visible
+  "(let MaybeDict ((x (Just (+ y 1))) (y (Just 2))) (monad-return MaybeDict x))"
+  "Unknown symbol" '(:type-check t :elaborate t))
+(tl-test-reject tl-monad-let-needs-binding-list
+  "(let MaybeDict x (Just 1))"
+  "monadic let requires a binding list" nil)
+(tl-test-reject tl-monad-let-bad-binding
+  "(let MaybeDict ((x 1 2)) (Just 1))"
+  "Invalid monadic let binding" nil)
+(tl-test-eval tl-monad-let-pattern-binding
+  "(let MaybeDict (((Pair a b) (Just (Pair 1 2)))) (monad-return MaybeDict b))"
+  "(Just 2)" '(:type-check t :elaborate t))
+(tl-test-reject tl-monad-let-pattern-binding-must-match
+  "(let MaybeDict (((Just x) (Just 1))) (monad-return MaybeDict x))"
+  "Cannot apply monad-fmap" '(:type-check t))
+(tl-test-reject tl-monad-let-needs-body
+  "(let MaybeDict ((x (Just 1))))"
+  "monadic let requires a body" nil)
+
+;;; Lux's other monadic verbs
+
+(tl-test-eval tl-monad-if-true
+  "(monad-if MaybeDict (Just True) (Just 1) (Just 2))"
+  "(Just 1)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-if-false
+  "(monad-if MaybeDict (Just False) (Just 1) (Just 2))"
+  "(Just 2)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-if-failure
+  "(monad-if MaybeDict Nothing (Just 1) (Just 2))"
+  "Nothing" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-deferred-keeps-first
+  "(monad-deferred MaybeDict (Just 1) (Just 2))"
+  "(Just 1)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-deferred-runs-second
+  "(monad-deferred MaybeDict (Just 1) Nothing)"
+  "Nothing" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-deferred-mixed-value-types
+  "(monad-deferred MaybeDict (Just 1) (Just \"s\"))"
+  "(Just 1)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-and-pairs
+  "(monad-and MaybeDict (Just 1) (Just 2))"
+  "(Just (Pair 1 2))" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-and-failure
+  "(monad-and MaybeDict (Just 1) Nothing)"
+  "Nothing" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-and-mixed-value-types
+  "(monad-and MaybeDict (Just 1) (Just \"s\"))"
+  "(Just (Pair 1 s))" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-when-runs-action
+  "(monad-when MaybeDict (Just True) (Just \"s\"))"
+  "(Just Unit)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-when-false-skips-action
+  "(monad-when MaybeDict (Just False) Nothing)"
+  "(Just Unit)" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-when-test-fails
+  "(monad-when MaybeDict Nothing (Just \"s\"))"
+  "Nothing" '(:type-check t :elaborate t))
+(tl-test-eval tl-monad-then-composes
+  "((monad-then MaybeDict (lambda (x) (Just (+ x 1)))) (Just 1))"
+  "(Just 2)" '(:type-check t :elaborate t))
 
 ;;; load: loading .tls definitions from a program
 
@@ -347,6 +530,78 @@
   (let ((file (tl-test--tls-file "(define (lib-double n) (* n 2))")))
     (should (equal (tl-test--render
                     (format "(seq (load %S) (lib-double 21))" file) nil)
+                   "42"))))
+
+(ert-deftest tl-load-runs-a-top-level-do ()
+  "A `.tls' file may run a type-directed `do' block at top level.
+The `.tls' loader defines a `do' macro for exactly this: the block's
+`<-' and `return' spelling is term-lisp syntax, not an elisp call, so
+without the macro `load' would report `do' as a void function."
+  (let ((file (tl-test--tls-file
+               (concat "(do (x <- (Just 1)) (return (+ x 1)))\n"
+                       "(define (lib-answer) 42)"))))
+    (should (equal (tl-test--render
+                    (format "(seq (load %S) (lib-answer))" file) nil)
+                   "42"))))
+
+(ert-deftest tl-load-runs-a-top-level-do-with-dict ()
+  "A `.tls' file may run an explicit-dictionary `do' block at top level."
+  (let ((file (tl-test--tls-file
+               (concat "(do MaybeDict (x <- (Just 1)) (return (+ x 1)))\n"
+                       "(define (lib-answer) 42)"))))
+    (should (equal (tl-test--render
+                    (format "(seq (load %S) (lib-answer))" file) nil)
+                   "42"))))
+
+(ert-deftest tl-load-runs-a-top-level-monadic-let ()
+  "A `.tls' file may run a monadic `let' at top level.
+The term-lisp `load' builtin parses the file as term-lisp forms, so the
+monadic `let' reaches the evaluator rather than elisp's special form."
+  (let ((file (tl-test--tls-file
+               (concat "(let MaybeDict ((x (Just 1))) (monad-return MaybeDict (+ x 1)))\n"
+                       "(define (lib-answer) 42)"))))
+    (should (equal (tl-test--render
+                    (format "(seq (load %S) (lib-answer))" file) nil)
+                   "42"))))
+
+(ert-deftest tl-load-runs-a-top-level-pattern-let ()
+  "A `.tls' file may destructure with an ordinary `let' at top level.
+The term-lisp reader sees the binding pattern directly, so this works
+through the `load' builtin and, below, through the elisp entry point."
+  (let ((file (tl-test--tls-file
+               (concat "(let (((Pair a b) (Pair 1 2))) (Pair b a))\n"
+                       "(define (lib-answer) 42)"))))
+    (should (equal (tl-test--render
+                    (format "(seq (load %S) (lib-answer))" file) nil)
+                   "42"))))
+
+(ert-deftest tl-load-elisp-entry-routes-a-top-level-pattern-let ()
+  "The elisp `termlisp-load' entry point also runs a top-level pattern `let'.
+An elisp `let' cannot destructure, so a binding whose left side is a
+compound pattern is unambiguously term-lisp and is handed to the
+term-lisp evaluator, just as the monadic shape is."
+  (let* ((file (tl-test--tls-file
+                (concat "(let (((Pair a b) (Pair 1 2))) (Pair b a))\n"
+                        "(define (lib-answer) 42)")))
+         (env (termlisp-load-prelude
+               (termlisp-make-env '(:type-check t :elaborate t)))))
+    (termlisp-load file env)
+    (should (equal (termlisp-value->string (termlisp-eval "(lib-answer)" env))
+                   "42"))))
+
+(ert-deftest tl-load-elisp-entry-routes-a-top-level-monadic-let ()
+  "The elisp `termlisp-load' entry point also runs a top-level monadic `let'.
+`let' is an elisp special form, so a macro cannot claim it.  Instead
+`termlisp-load' reads top-level forms through `load-read-function' and
+hands the unambiguous `(let MONAD ...)' shape to the term-lisp
+evaluator, leaving an ordinary `(let BINDINGS ...)' to elisp."
+  (let* ((file (tl-test--tls-file
+                (concat "(let MaybeDict ((x (Just 1))) (monad-return MaybeDict (+ x 1)))\n"
+                        "(define (lib-answer) 42)")))
+         (env (termlisp-load-prelude
+               (termlisp-make-env '(:type-check t :elaborate t)))))
+    (termlisp-load file env)
+    (should (equal (termlisp-value->string (termlisp-eval "(lib-answer)" env))
                    "42"))))
 
 (ert-deftest tl-load-visible-to-later-typechecked-forms ()
@@ -1039,6 +1294,33 @@ file called NAME."
   "(define (resty x (:list xs)) (Pair x xs))" "(resty 1 2 3)" "(Pair 1 (2 3))")
 (tl-test-sub tl-app-rest-clause-exact
   "(define (resty x (:list xs)) (Pair x xs))" "(resty 1)" "(Pair 1 nil)")
+
+;;; Lambda parameters are patterns
+
+;; A lambda reads its parameters exactly as a define reads its clause
+;; parameters, so a parameter may destructure its argument.
+
+(tl-test-eval tl-lambda-pattern-just
+  "((lambda ((Just x)) (+ x 1)) (Just 2))" "3"
+  '(:type-check t :elaborate t))
+(tl-test-eval tl-lambda-pattern-pair
+  "((lambda ((Pair x y)) (Pair y x)) (Pair 1 2))" "(Pair 2 1)"
+  '(:type-check t :elaborate t))
+(tl-test-eval tl-lambda-pattern-nullary
+  "((lambda (Nothing) 0) Nothing)" "0"
+  '(:type-check t :elaborate t))
+(tl-test-eval tl-lambda-pattern-nested
+  "((lambda ((Pair (Just x) xs)) x) (Pair (Just 1) Nil))" "1"
+  '(:type-check t :elaborate t))
+(tl-test-eval tl-lambda-pattern-mixed-with-variable
+  "(((lambda ((Just x) y) (Pair x y)) (Just 1)) 2)" "(Pair 1 2)"
+  '(:type-check t :elaborate t))
+(tl-test-eval tl-lambda-pattern-partial
+  "((lambda ((Just x) y) (Pair x y)) (Just 1))" "#<partial>"
+  '(:type-check t))
+(tl-test-reject tl-lambda-pattern-no-match
+  "((lambda ((Just x)) x) Nothing)" "No matching clause for lambda"
+  '(:type-check t :elaborate t))
 
 ;;; Ziplist
 

@@ -425,7 +425,9 @@ Status values: `[ ]` not started, `[~]` in progress, `[x]` done.
     successful elaboration zonks a dictionary value's stored type, so
     the stock `monad-return MaybeDict' refuses its second type in the
     same env -- probes and tests stay on the fresh-env-per-evaluation
-    model the suite already uses.
+    model the suite already uses.  (The second wall is gone: the
+    dictionary round below generalizes a constructor-built dictionary
+    as a syntactic value.)
   - [x] Oracle pins moved with the prelude and nothing was pinned
     away: kind-violated 12 -> 30 in three shapes the reasons report
     verbatim (a pattern variable declared a value and applied; a
@@ -1133,3 +1135,55 @@ Status values: `[ ]` not started, `[~]` in progress, `[x]` done.
   (`emacs -Q --batch -L . -f batch-byte-compile FILE`, one file per process, no
   output) -- that is the condition native compilation meets -- and
   `loaddefs-generate` over the tree prints no prefix warning.
+
+## Round: monadic verbs, lambda patterns, and a generalized dictionary
+
+- [x] **`monad-when`** — Lux's conditional action.  Written as syntax
+  like `monad-deferred`/`monad-and`: bind the test, run the action only
+  when it is `True`, discard the action's value and return `Unit` in
+  the monad.  A false test skips the action entirely (pinned with
+  `Nothing` as the action), and a failing test propagates instead of
+  reaching the action.
+- [x] **Lambda parameters are patterns** — `tl-infer-lambda` reads each
+  parameter with `tl-infer-pattern`, exactly as a `define` clause reads
+  it, and the evaluator compiles closures' parameters with
+  `tl-pattern-parse` and matches them through `tl-match-seq`.  A
+  partially applied pattern lambda still makes a `#<partial>`, and a
+  mismatch is the same `No matching clause` a define clause reports.
+- [x] **The dictionary single-instantiation wall is gone** — a
+  constructor applied only to syntactic values is now a syntactic value
+  for the value restriction, so a top-level definition such as
+  `MaybeDict` is generalized instead of being fixed at one
+  instantiation.  The dictionary-taking verbs whose two actions have
+  different value types (`monad-deferred`, `monad-and`, `monad-when`)
+  are syntax that repeats the dictionary symbol, so each occurrence
+  instantiates the scheme afresh; explicit-dictionary `do` and the
+  monadic `let` get the same benefit.  Pinned by mixed-type tests for
+  all four forms.
+- [x] Gates: `make test` green, `make compile` 0 warnings.
+
+## Round: patterns in monadic `let`, and top-level `.tls` loading
+
+- [x] **Monadic `let` bindings are patterns** — the left-hand side of a
+  monadic binding is read exactly as a `lambda` parameter, so
+  `(let MaybeDict (((Pair a b) ACTION)) BODY)` destructures the value the
+  action produced.  As with a `do` binding, the pattern matches the
+  *unwrapped* value; `(Just x)` is a type error in that position because
+  the continuation receives the `x`, not the `Just x`.
+- [x] **Ordinary `let` bindings are patterns too** — `tl-infer-ir-Let`
+  now reads each binding's left-hand side with `tl-infer-pattern`, and the
+  evaluator's existing lambda lowering already compiled parameters as
+  patterns.  A plain name keeps let-polymorphism under the value
+  restriction; a compound pattern binds its variables monomorphically,
+  like the lambda parameters it lowers to.  `(let (((Pair a b) V)) ...)`
+  and `(let ((_ V)) ...)` now work, and the bindings remain parallel.
+- [x] **A top-level `let` loads from a `.tls` file** — `let` is an elisp
+  special form and no macro can claim it, so `termlisp-load` binds
+  `load-read-function` while it reads the file.  The unambiguous
+  `(let MONAD ...)` shape (a symbol where an ordinary `let` has a binding
+  list) and an ordinary `let` with a pattern binding (which elisp `let`
+  cannot express) are wrapped in `termlisp--load-eval` and handed to the
+  term-lisp evaluator; an ordinary `(let ((x 1)) ...)` stays elisp.
+  Top-level `do` already works through its macro and needs no such
+  routing.
+- [x] Gates: `make test` green, `make compile` 0 warnings.

@@ -94,10 +94,10 @@ the value side does."
     state-lift-a2 list-lift-a2 maybe-lift-a2 ziplist-lift-a2 maybe-ap
     ziplist-ap-step lift-a2 ap pure ziplist-pure ziplist-cons
     ziplist-traverse-list ziplist-mapm-list return bind fmap
-    monad-fmap monad-bind monad-return)
+    monad-fmap monad-bind monad-return monad-conjoint)
   "Prelude rules the kind checker refuses, by name.
 The kind side reads every reduct as a type with the pattern's
-variables shared, and these thirty-seven reducts it refuses, in
+variables shared, and these thirty-eight reducts it refuses, in
 three shapes the reasons report verbatim.  A variable the pattern
 declared a value, applied: the dictionary-field family -- `num-add'
 applies its `add', `foldr' applies the `FoldableDict' field `fo',
@@ -105,7 +105,8 @@ applies its `add', `foldr' applies the `FoldableDict' field `fo',
 applies the `MonoidDict' field `app', `run-endo' and `endo-mappend'
 apply the `Endo' field `f', `ziplist-ap-step' applies the `f' its
 `(Cons f fs)' pattern bound, and `ziplist-mapm-bind' applies the
-`b' its `(MonadDict b r f)' pattern bound -- and the five lift
+`b' its `(MonadDict b r f c)' pattern bound while `monad-conjoint'
+applies its `c' -- and the five lift
 implementations, whose uncurrying wrapper leaves a `(lambda (y) (f
 x y))' of function kind where the reading wants `*'.  A
 constructor application where a proper type is required: `to-list'
