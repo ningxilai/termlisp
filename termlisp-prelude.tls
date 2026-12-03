@@ -591,3 +591,18 @@
 
 ;; Assertions
 (define (assertEqual a b) (if (eq a b) True False))
+
+;; Syntax.  A macro is term-lisp code that runs while the next form is
+;; being read into the program.  The pattern spelling is the ordinary
+;; `define' parameter syntax, with quoted literals matching exact code;
+;; the body returns a form built with quasiquotation.  `when' and
+;; `unless' are the Lux shape: the arm they do not take is `Unit', so a
+;; non-literal test makes the body's type meet `Unit' in the `if' they
+;; expand to.  A literal test is decided at expansion, which is why
+;; `(when True 1)' keeps the `1' and typechecks.
+(macro (unless 'True body) `Unit)
+(macro (unless 'False body) body)
+(macro (unless test body) `(if ,test Unit ,body))
+(macro (when 'True body) body)
+(macro (when 'False body) `Unit)
+(macro (when test body) `(if ,test ,body Unit))

@@ -63,6 +63,7 @@ nullary constructor pattern instead of a variable."
         (list 'con pat)
       (cons 'var pat)))
    ((and (consp pat) (eq (car pat) :literal)) (list 'lit (cadr pat)))
+   ((and (consp pat) (eq (car pat) :code)) (list 'code (cadr pat)))
    ;; Before the generic cons branch below, which would take `:dot' for a
    ;; constructor called `:dot' and parse its argument as a subpattern.
    ((and (consp pat) (eq (car pat) :dot)) (list 'dot (cadr pat)))
@@ -97,6 +98,13 @@ Return `(ok . bindings)'.  CTX provides force/lit-eval/guard-eval/lambda-value."
        (if (tl-value-equal expected value (tl-match-ctx-force ctx))
            (cons t bindings)
          nil)))
+    ;; A piece of syntax, compared as data.  Macro parameters use this
+    ;; for a quoted literal such as `'True': the pattern names the datum
+    ;; the caller must have written, not an expression to evaluate.
+    ('code
+     (if (equal (funcall (tl-match-ctx-force ctx) value) (cadr pat))
+         (cons t bindings)
+       nil))
     ;; The same check as a literal, reached by a different road and
     ;; meaning a different thing.  The expression is evaluated in the
     ;; definition's scope, with no clause bindings in force -- a dot

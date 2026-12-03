@@ -10,6 +10,7 @@
 ;; suite registers itself from here instead of being named on the command
 ;; line.  `LOAD_PATH' already carries `-L test'.
 (require 'test-support)
+(require 'macro-test)
 (require 'prelude-test)
 (require 'curry-howard-test)
 (require 'nbe-test)
@@ -1004,8 +1005,8 @@ point now, which is where the copying actually happens."
 
 (defun tl-test--scheme-datum (src name)
   "Evaluate SRC in a fresh elaborating prelude and render NAME's scheme.
-The variables of the rendered datum are renamed, since the reader would
-take a `?N' in the source for a character literal."
+The variables of the rendered datum are renamed, since the `?N' names
+`tl-type-to-datum' invents are an implementation detail."
   (let ((env (termlisp-make-env '(:elaborate t :type-check t))))
     (termlisp-load-prelude env)
     (termlisp-eval src env)
@@ -1366,12 +1367,11 @@ well-kinded and has to run."
         (should (eq status 0))
         (should (string-match-p "prelude-ok" (buffer-string)))))))
 
-;; The magic string is what `termlisp--ensure-magic-string' looks for at
-;; the head of a `.tls' file, and what it inserts when it does not find
-;; it there -- so the bundled prelude has to ship the current spelling,
-;; or loading it would rewrite the installed copy in place.  The
-;; spelling is itself the promise: `scheme' is the language a `.tls'
-;; file is written in, elisp being only how it gets read.
+;; The magic string is an editor hint: the term-lisp reader sees a `;'
+;; comment and loading never writes to a source file.  The bundled
+;; prelude still ships the current spelling so that an editor opens it
+;; as `scheme-mode'.  The spelling is the promise: `scheme' is the
+;; language a `.tls' file is written in.
 
 (ert-deftest tl-magic-string-opens-a-tls-file-in-scheme-mode ()
   "The magic string asks for `scheme-mode', not `emacs-lisp-mode'."
@@ -1490,17 +1490,16 @@ well-kinded and has to run."
   (should-not (termlisp-eval-submission ";; nothing to evaluate"))
   (should-not (termlisp-eval-submission "  \n ")))
 
-;; The trust boundary needs no read-time-evaluation switch, because the
-;; Emacs Lisp reader has never had one: the dispatch on the character
-;; following the hash has no `.' case, so `#.' is invalid read syntax and
-;; the `(boundp 'read-eval)' guard the reader used to carry could never
-;; have fired on any version.
+;; The trust boundary is the grammar itself.  The reader is term-lisp's
+;; own and has no `#' dispatch at all: there is no read-time evaluation
+;; to disable, no label syntax to bound and no host reader extension that
+;; can smuggle behaviour in.  Every non-grammar spelling is a parse
+;; error, and the completeness question sends an error to evaluation
+;; rather than waiting for input that would balance it.
 
 (ert-deftest tl-reader-cannot-evaluate-at-read-time ()
-  "`#.' is invalid read syntax, so reading it is a parse error."
+  "`#.' is not syntax at all, so reading it is a parse error."
   (should-error (termlisp-parse "#. (1+ 2)") :type 'termlisp-parse-error)
-  ;; The completeness question sends it to evaluation like any other
-  ;; read error, rather than waiting for input that would balance it.
   (should (termlisp-read-complete-p "#. (1+ 2)")))
 
 (provide 'aldor-test)

@@ -13,7 +13,8 @@
     - [Literals and the reader](#literals-and-the-reader)
     - [Top-level forms](#top-level-forms)
     - [Expressions](#expressions)
-    - [One caveat about .tls files](#one-caveat-about-tls-files)
+    - [Loading a .tls file](#loading-a-tls-file)
+    - [Macros](#macros)
     - [Patterns](#patterns)
     - [Types](#types)
     - [Kinds](#kinds)
@@ -145,23 +146,35 @@ The boundary the project is probing, concretely:
 
 ### Literals and the reader
 
-Top-level forms are ordinary S-expressions read with the **Emacs Lisp
-reader**, so elisp literal syntax carries over: integers, floats, strings,
-character literals such as `?a` and `?\n`, and symbols. Comments run from
-`;` to end of line.
+Top-level forms are S-expressions read with the **term-lisp reader**, not
+the Emacs Lisp reader (`termlisp-reader.el`). It knows exactly the
+grammar the language has:
 
-The reader accepts the elisp reader grammar — vectors, records, quoted
-forms, radix prefixes — with one thing switched off. Binding
-`read-circle` to nil rejects **every** `#1=` label, not just circular
-ones: a finite `#1=(a b)` fails exactly as a self-referential one would.
-Read-time evaluation is not a switch at all: the Emacs Lisp reader has
-never had it, so `#.` has always been invalid read syntax and there was
-never a `read-eval` variable to turn off. That is deliberate: this reader
-is for **trusted** term-lisp source, not arbitrary untrusted input.
+| form | meaning |
+|---|---|
+| `42`, `-7`, `0.5`, `1e2` | numbers; a leading `-` is a sign |
+| `"text"` | a string, with `\n`, `\t`, `\r`, `\f`, `\v`, `\a`, `\b`, `\e`, `\0`, `\\`, `\"` and `\xHH` escapes |
+| `foo`, `+`, `?N`, `pair?` | a symbol (`+5` is a symbol, not the number five) |
+| `(...)` | a list; `()` is nil, the empty code list |
+| `'F`, `` `F ``, `,F`, `,@F` | quote, quasiquote, unquote and unquote-splicing |
 
-One consequence is worth stating plainly: `?0` is a character literal, not
-a symbol. You cannot write a type variable called `?N`, and the test suite
-renames such variables for exactly that reason.
+Comments run from `;` to end of line. Whitespace is any C0 control or
+NBSP. Anything else is a parse error: in particular there are **no**
+vectors or square brackets, records (`#s(...)`), character literals
+(`?a` is the symbol `?a`), uninterned symbols (`#:foo`), `#'` function
+quotes, label syntax (`#1=`) or read-time evaluation (`#.`). The reader
+has no `#` dispatch at all, so there is no switch to disable and nothing
+to bound: the grammar is the whole of what reading does, and reading is
+therefore safe for untrusted source.
+
+Two consequences are worth stating plainly. There is no dotted-pair
+syntax in source — code lists are built with `cons`/`code-cons` by a
+macro, not written with a dot — and `?N` can now name a type variable
+instead of being an Emacs character literal.
+
+The reader's output is also the language's code representation (see
+[Macros](#macros)): numbers, strings, symbols and conses are what a
+quotation returns and what the expander consumes.
 
 ### Top-level forms
 
@@ -179,6 +192,7 @@ The evaluator dispatches top-level forms in `tl-eval-top`
 | `(: name TYPE)` | declare a signature for `name` |
 | `(do ...)` | desugar to `bind`/`return` before anything else runs |
 | `(class ...)` / `(instance ...)` | declare a type class and an instance |
+| `(macro ...)` | declare a macro; consumed by expansion, so it produces no value |
 | anything else | evaluated as an expression |
 
 Three details that the table alone will not tell you.
@@ -399,60 +413,130 @@ that did not generalize is still one value at one instantiation; define
 it at top level, or bind it with a syntactic value, when one expression
 needs it at two types.
 
-**There is no `quote`.** `'foo` reads as `(quote foo)` and comes back as
-that two-element list, not as the symbol `foo`:
+**`quote` is the way to write code as data.** `'foo` is the symbol
+`foo`, and `'(a b)` is the two-element list. That is the very data the
+reader returns, so a quotation is the value a macro consumes and
+produces; in checked code the checker gives a quotation a fresh type
+variable, because code has no static type of its own:
 
 ```
-'foo    => (quote foo)
-'(a b)  => (quote (a b))
+'foo    => foo
+'(a b)  => (a b)
 ```
 
-### One caveat about `.tls` files
+`quasiquote` is the template form: `` `(a ,(+ 1 2)) `` answers
+`(a 3)`, and `,@` splices a proper list into the surrounding one. Both
+are ordinary expression syntax, not macro-only.
+
+### Loading a `.tls` file
 
 `termlisp-load` — the path `termlisp-load-prelude` and the library use —
-reads a file and evaluates each top-level form as **elisp**. That works
-for the forms it defines macros for: `datatype`, `define`, `rewrite`,
-`reduce`, `do`, `class`, `instance` and `:`. The forms it does not
-define a macro for will fail in a `.tls` file:
+reads a file with `termlisp-parse-file` and evaluates each top-level form
+as **term-lisp**. There is no Emacs Lisp layer and no host reader
+involved: `datatype`, `datatype-extension`, `define`, `rewrite`,
+`reduce`, `do`, `class`, `instance`, `:`, a top-level `let` (plain or
+monadic) and `provide`/`require` are all just forms of the language, so
+nothing has to be re-spelled for a file.
 
 ```lisp
-(datatype-extension Expr (Add Expr Expr))   ; void: datatype-extension
+(datatype-extension Expr (Add Expr Expr))   ; a top-level form like any other
+(let MaybeDict ((x (Just 1))) (monad-return MaybeDict (+ x 1)))
+(provide "my-library")
 ```
 
-A top-level `do` works because `termlisp-load` has a `do` macro that
-quotes the block — its `<-` and `return` spelling is term-lisp syntax —
-for the term-lisp evaluator, just as the declaration macros quote their
-arguments.
+The load is one batch and one transaction. A name a later form declares
+is knowable while an earlier one is checked, forward references are
+linked once the file has run, and coverage is flushed once at the end.
+Success journals the file, with any feature `provide` stamped on the
+record, so `remove` can undo the whole load and `require` can find it;
+failure restores the environment and installs nothing. Loading only
+reads the file: the magic string is an editor hint that the reader skips
+as a comment, and nothing writes it back.
 
-A top-level monadic `let`, and an ordinary `let` that destructures, also
-work, but not through a macro: `let` is an elisp special form, so no
-macro can claim it. `termlisp-load` binds `load-read-function` while it
-reads the file and hands the unambiguous term-lisp shapes to the
-term-lisp evaluator: `(let MONAD ...)` (a symbol where an ordinary
-`let` has a binding list) and `(let ((PATTERN V) ...) ...)` when a
-binding's left side is not a plain name. An ordinary
-`(let ((x 1)) ...)` is still read as elisp.
+`termlisp-eval-file` runs a file the same way but does not journal it.
+The `load` builtin uses the same path from inside a program, so a
+library loads identically whichever route reaches it.
 
-The remaining forms are fine everywhere else — the REPL,
-`termlisp-eval-file` and `termlisp-eval` all go through the reader
-instead. If you need one at the top level of a file, evaluate it through
-`termlisp-eval-file`.
+### Macros
 
-The same caveat reaches `provide` and `require`: they are termlisp
-builtins, and a top-level `(provide "name")` in a file loaded by
-`termlisp-load` would be read as **elisp's** `provide`, which wants a
-symbol. A library that carries a feature name is therefore written for
-the builtin route — which is also what `load` inside termlisp uses, so
-`require` and the REPL banner see it either way a program loads.
+A macro is term-lisp code that runs while a form is being read into the
+program, not while the program runs. The code it consumes and produces
+is the same data the reader returns — symbols, numbers, strings and
+conses — so `Code` is not a second syntax tree: it is a quotation. A
+macro is therefore an ordinary function from code to code.
 
-A termlisp program does not go through `termlisp-load` at all: the
-`load` builtin reads its file with the termlisp reader, so a
-`datatype-extension` and a top-level monadic `let` load from inside
-termlisp — in checked and unchecked environments alike (a top-level
-monadic `let` now also works through `termlisp-load`, as above). That
-path also journalled each load — with the feature `provide` stamped on
-it, if the file named itself — which is what the `remove` builtin
-restores and the `require` builtin reads.
+There are two spellings:
+
+```lisp
+;; A pattern macro: parameters are patterns over syntax, and clauses
+;; with the same name are tried in order.
+(macro (unless 'True body) `Unit)
+(macro (unless 'False body) body)
+(macro (unless test body) `(if ,test Unit ,body))
+
+;; A raw macro: the expression evaluates now to a function of one
+;; argument, the list of argument forms.
+(macro twice
+  (lambda (args) `(Pair ,(code-head args) ,(code-head args))))
+```
+
+A pattern parameter is read like a `define` parameter:
+
+| parameter | matches |
+|---|---|
+| `x` | any form; binds the syntax as `x` |
+| `'LITERAL` | exactly that piece of code |
+| `(Ctor p...)` | a form whose head is the symbol `Ctor` |
+| `(:list x)` | the remaining argument forms, collected as a list |
+
+The body returns one form, or `(splice FORM...)` to expand a top-level
+call into several forms:
+
+```lisp
+(macro (define-two)
+  (splice (code-list 'define (code-list 'one) 1)
+          (code-list 'define (code-list 'two) 2)))
+```
+
+`quote`, `quasiquote`, `unquote` and `unquote-splicing` build forms;
+`gensym` invents a fresh uninterned name for hygiene. When pattern
+matching is not enough, `code-head`, `code-tail`, `code-cons`,
+`code-list`, `code-length`, `code-append`, `code-reverse` and
+`code-null?` manipulate a form as a list, while `symbol?`, `string?`,
+`number?`, `symbol->string` and `string->symbol` inspect its atoms.
+`macroexpand-1` and `macroexpand` show what an expansion produces.
+
+Expansion happens before checking and evaluation, over a whole
+submission or file in order. That gives the rules:
+
+- A macro must be defined before the first form that uses it.
+- A `macro` definition is consumed by expansion: it declares syntax and
+  produces no value.
+- An expansion may produce definitions that belong to the same batch,
+  and a macro may expand into further macro calls.
+- A macro body is not type-checked; it runs at expansion time. It may
+  use the prelude, the builtins and anything an earlier load brought in.
+  It **cannot** call a function defined later in the same batch, because
+  the expansion pass runs before that batch's definitions are evaluated
+  (building code with quasiquote needs no function at all).
+- Expansion past `tl-expand-limit` levels is refused rather than looped
+  on.
+
+Macros live in the environment (`tl-env-macros`), so they are snapshotted
+with a load and undone by `remove`, and a REPL submission registers them
+for the next one.
+
+The prelude's `when` and `unless` are the Lux shape: the arm not taken is
+`Unit`, so a non-literal test makes both arms `Unit` in the `if` they
+expand to, and the body has to be a `Unit` action too. A literal test is
+decided at expansion instead, which is why `(when True 1)` answers `1`:
+
+```lisp
+(when True 1)    => 1
+(when False 1)   => Unit
+(unless False 1) => 1
+(unless True 1)  => Unit
+```
 
 ### Patterns
 
@@ -788,8 +872,8 @@ API:
   clauses, datatypes, types — so its names are unknown again; a file
   loaded inside another load comes out with that load rather than on
   its own.
-- `provide` / `require` — library names, elisp's `provide`/`require`
-  over the same machinery. A file that ends with
+- `provide` / `require` — library names, over the same journal machinery
+  elisp's `features` list provides. A file that ends with
   `(provide "geometry")` stamps that feature onto the record of the
   load it ran inside; the per-environment journal of loads *is* the
   `features` list, so `remove` deletes a feature with the record that
@@ -805,6 +889,12 @@ API:
   loaded for is refused rather than loaded forever, and `remove` and
   the REPL banner accept a feature name wherever they name a loaded
   library.
+- Macro-time helpers — `splice`, `code-head`, `code-tail`, `code-cons`,
+  `code-list`, `code-append`, `code-reverse`, `code-length`,
+  `code-null?`, `symbol?`, `string?`, `number?`, `symbol->string`,
+  `string->symbol`, `gensym`, `macroexpand` and `macroexpand-1`. These
+  are the primitives a macro body uses; [Macros](#macros) is how they
+  fit together.
 
 The prelude defines the booleans, pairs, `Either`/`Void`, lists, `Nat`,
 `Vec`, `Fin`, `Eq`, monads and type classes, the categorical tower —
@@ -1270,6 +1360,7 @@ outside the match still reached, nil when every cut was local.
 | `datatypes`, `constructors` | datatype declarations and their constructors |
 | `type-env`, `sig-env`, `kind-env` | inferred schemes, declared signatures, kinds |
 | `class-env`, `instance-env`, `method-env` | type classes and their dictionaries |
+| `macros` | user macros, as `tl-macro` objects |
 | `globals` | global bindings |
 | `options` | the option plist |
 | `current` | a linked environment, if any |
@@ -1471,8 +1562,8 @@ termlisp-ir-types.el    ; HM typing for the lowering IR
 termlisp-resolve.el     ; unification-driven overload resolution
 termlisp-elaborate.el   ; dictionary-passing elaborator
 termlisp-exhaust.el     ; coverage / exhaustiveness checking
-termlisp-eval.el        ; lazy TCO evaluator, `do', top-level forms
-termlisp-load.el        ; load .tls files as elisp
+termlisp-eval.el        ; lazy TCO evaluator, macros, `do', top-level forms
+termlisp-load.el        ; load .tls files into an environment
 termlisp-graph.el       ; term-graph rewriting core
 termlisp-graph-unify.el ; graph unification (union-find)
 termlisp-dpo.el         ; Double-Pushout rewriting, simulated via SPO

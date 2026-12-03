@@ -317,6 +317,29 @@ variable that is deliberately being used at several."
 (defun tl-infer-ir-quote (_env _expr)
   (cons (tl-fresh-tvar) nil))
 
+;; A quasiquotation and the two expository expanders answer code.  Code
+;; has no static type in this language -- it is the same data the reader
+;; returns -- so the checker gives the whole form a fresh variable, just
+;; as it does for `quote'.  The important case is a macro body, which is
+;; never checked; these rules keep a quotation used at the top level or
+;; inside an ordinary expression from being reported as an unknown
+;; function.
+(defun tl-infer-ir-code (_env _expr)
+  "Give a form that produces code a fresh type variable.
+Code has no static type here, so the quotation or expansion is usable
+wherever its context asks for a value; the form itself is not traversed."
+  (cons (tl-fresh-tvar) nil))
+
+(defun tl-infer-ir-code-args (env expr)
+  "Infer EXPR's arguments in ENV and answer a fresh variable for its result.
+The variadic code helpers have no arity to register a scheme for; this
+still walks the arguments, so an unknown name inside one is caught."
+  (let ((bindings nil))
+    (dolist (arg (cdr expr))
+      (let ((r (tl-infer (tl-zonk-env env bindings) arg)))
+        (setq bindings (tl-compose-bindings bindings (cdr r)))))
+    (cons (tl-fresh-tvar) bindings)))
+
 ;;; Application forms.
 
 (defun tl-ir-apply (_env ftype arg-types bindings)
@@ -386,6 +409,9 @@ result is left unconstrained rather than aborting the whole program."
      (cons (tl-tcon 'Ref (list (tl-apply-bindings (car r) (cdr r))))
            (cdr r)))))
 (tl-ir-register 'quote #'tl-infer-ir-quote)
+(tl-ir-register 'quasiquote #'tl-infer-ir-code)
+(tl-ir-register 'macroexpand #'tl-infer-ir-code)
+(tl-ir-register 'macroexpand-1 #'tl-infer-ir-code)
 (tl-ir-register 'funcall #'tl-infer-ir-funcall)
 (tl-ir-register 'ApplyTuple #'tl-infer-ir-ApplyTuple)
 (tl-ir-register '- #'tl-infer-ir-minus)
@@ -511,6 +537,33 @@ result is left unconstrained rather than aborting the whole program."
   (tl-tscheme nil (tl-tarrow (tl-tstring) (tl-tunit))))
 (tl-register-builtin-type 'require
   (tl-tscheme nil (tl-tarrow (tl-tstring) (tl-tunit))))
+
+;; Macro-time helpers.  `Code' is term-lisp data, and the value universe
+;; has no `Code' type, so a helper that builds or destructures syntax
+;; answers a fresh variable, exactly as `quasiquote' does above.  The
+;; variadic ones (`code-list', `code-append', `splice') have no fixed
+;; arity to register, so they are head rules; the others get schemes.
+;; Their arguments are still inferred -- a typed call with an unknown
+;; symbol in it is an error like any other.
+(dolist (name '(code-list code-append splice))
+  (tl-ir-register name #'tl-infer-ir-code-args))
+(let ((a (tl-fresh-tvar)))
+  (dolist (name '(code-null? symbol? string? number?))
+    (tl-register-builtin-type name
+      (tl-tscheme (list a) (tl-tarrow a (tl-tbool))))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'code-length
+    (tl-tscheme (list a) (tl-tarrow a (tl-tint)))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'symbol->string
+    (tl-tscheme (list a) (tl-tarrow a (tl-tstring)))))
+(let ((a (tl-fresh-tvar)) (r (tl-fresh-tvar)))
+  (dolist (name '(code-head code-tail code-reverse string->symbol gensym))
+    (tl-register-builtin-type name
+      (tl-tscheme (list a r) (tl-tarrow a r)))))
+(let ((a (tl-fresh-tvar)) (b (tl-fresh-tvar)) (r (tl-fresh-tvar)))
+  (tl-register-builtin-type 'code-cons
+    (tl-tscheme (list a b r) (tl-tarrow a (tl-tarrow b r)))))
 
 ;;; HM schemes for the exact-numeric IR helpers.
 ;;

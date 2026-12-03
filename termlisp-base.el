@@ -82,6 +82,7 @@ the REPL banner reads it."
   (instance-env (make-hash-table :test #'eq))
   (method-env (make-hash-table :test #'eq))
   (clauses (make-hash-table :test #'eq))
+  (macros (make-hash-table :test #'eq))
   (globals nil)
   (loads nil)
   (options termlisp-default-options)

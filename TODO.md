@@ -1185,5 +1185,55 @@ Status values: `[ ]` not started, `[~]` in progress, `[x]` done.
   cannot express) are wrapped in `termlisp--load-eval` and handed to the
   term-lisp evaluator; an ordinary `(let ((x 1)) ...)` stays elisp.
   Top-level `do` already works through its macro and needs no such
-  routing.
+  routing.  *(Superseded by the reader round below: the elisp loading
+  layer, and this routing with it, has been removed.)*
 - [x] Gates: `make test` green, `make compile` 0 warnings.
+
+## Round: the term-lisp reader, and Lux-style user macros
+
+This round removes the last piece of Emacs Lisp from the language's own
+syntax and gives the language a user macro system in the Lux shape.
+
+- [x] **A reader written for term-lisp** — `termlisp-reader.el` is a
+  recursive reader over the grammar the language has: numbers (a leading
+  `-` is a sign; `+5` is a symbol), strings with C escapes and `\xHH`,
+  symbols, lists, and `'`/`` ` ``/`,`/`,@`.  `#` is not a dispatch
+  character at all, so vectors, records, characters, `#'`, labels and
+  `#.` are parse errors rather than features to disable; `[...]` and
+  `{...}` are refused too.  `termlisp-parse`, `termlisp-parse-file` and
+  `termlisp-read-complete-p` keep their signatures.
+- [x] **One loading path** — `termlisp-load` reads with
+  `termlisp-parse-file`, expands macros, and runs the same batch
+  evaluator a submission uses.  The elisp macro layer and the
+  `load-read-function` routing are gone; `termlisp-load.el` is a
+  facade over `termlisp--load-file`.  Loading is read-only: the magic
+  string is an editor hint the reader skips as a comment, and nothing
+  writes it back.  A top-level `let` (plain or monadic), `provide` and
+  `require` are just language forms now.
+- [x] **Pattern macros** — `(macro (NAME PATTERN...) BODY)`.  Parameters
+  are `define` parameters extended with quoted literals (`'True`,
+  `(:code LIT)`), constructor-head lists, and `(:list REMAINDER)`.
+  Repeated clauses with the same name match in order.  A definition is
+  consumed by expansion and produces no value.
+- [x] **Raw function macros** — `(macro NAME EXPR)` evaluates `EXPR`
+  now to a function of the argument-form list, the `List Code -> List
+  Code` shape Lux uses when a template is not enough.
+- [x] **Code is data** — `quote`, `quasiquote`, `unquote`,
+  `unquote-splicing`, `splice`, `gensym`, `macroexpand`,
+  `macroexpand-1`, the `code-*` list helpers and the atom predicates
+  are available to a macro body.  Bodies are not typechecked; they run
+  at expansion time against the prelude and anything an earlier load
+  brought in.
+- [x] **Expansion is a batch pass** — a whole submission or file is
+  expanded in source order before checking and evaluation, so a macro
+  may expand into further macros or into definitions that belong to the
+  same batch.  It cannot call a function a later form in the same batch
+  defines.  Depth is bounded by `tl-expand-limit`.
+- [x] **Macros live in the environment** — `tl-env-macros` is part of
+  the load snapshot, so a failed load rolls back a macro it was
+  extending and `remove` undoes the macros a file declared.
+- [x] **`when`/`unless` in the prelude** — the Lux shape, with literal
+  `True`/`False` clauses decided at expansion and a non-literal test
+  expanding to an `if` whose untaken arm is `Unit`.
+- [x] Gates: `make test` green, `make compile` 0 warnings, checkdoc
+  multiset zero new.

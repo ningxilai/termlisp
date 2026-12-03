@@ -556,7 +556,7 @@ without the macro `load' would report `do' as a void function."
 (ert-deftest tl-load-runs-a-top-level-monadic-let ()
   "A `.tls' file may run a monadic `let' at top level.
 The term-lisp `load' builtin parses the file as term-lisp forms, so the
-monadic `let' reaches the evaluator rather than elisp's special form."
+monadic spelling is just the language's own."
   (let ((file (tl-test--tls-file
                (concat "(let MaybeDict ((x (Just 1))) (monad-return MaybeDict (+ x 1)))\n"
                        "(define (lib-answer) 42)"))))
@@ -566,8 +566,8 @@ monadic `let' reaches the evaluator rather than elisp's special form."
 
 (ert-deftest tl-load-runs-a-top-level-pattern-let ()
   "A `.tls' file may destructure with an ordinary `let' at top level.
-The term-lisp reader sees the binding pattern directly, so this works
-through the `load' builtin and, below, through the elisp entry point."
+The reader sees the binding pattern directly, so this works through the
+`load' builtin and, below, through the `termlisp-load' entry point."
   (let ((file (tl-test--tls-file
                (concat "(let (((Pair a b) (Pair 1 2))) (Pair b a))\n"
                        "(define (lib-answer) 42)"))))
@@ -575,11 +575,10 @@ through the `load' builtin and, below, through the elisp entry point."
                     (format "(seq (load %S) (lib-answer))" file) nil)
                    "42"))))
 
-(ert-deftest tl-load-elisp-entry-routes-a-top-level-pattern-let ()
-  "The elisp `termlisp-load' entry point also runs a top-level pattern `let'.
-An elisp `let' cannot destructure, so a binding whose left side is a
-compound pattern is unambiguously term-lisp and is handed to the
-term-lisp evaluator, just as the monadic shape is."
+(ert-deftest tl-load-entry-runs-a-top-level-pattern-let ()
+  "The `termlisp-load' entry point also runs a top-level pattern `let'.
+Both entry points read the file with the term-lisp reader, so a binding
+whose left side is a compound pattern needs no special routing."
   (let* ((file (tl-test--tls-file
                 (concat "(let (((Pair a b) (Pair 1 2))) (Pair b a))\n"
                         "(define (lib-answer) 42)")))
@@ -589,12 +588,11 @@ term-lisp evaluator, just as the monadic shape is."
     (should (equal (termlisp-value->string (termlisp-eval "(lib-answer)" env))
                    "42"))))
 
-(ert-deftest tl-load-elisp-entry-routes-a-top-level-monadic-let ()
-  "The elisp `termlisp-load' entry point also runs a top-level monadic `let'.
-`let' is an elisp special form, so a macro cannot claim it.  Instead
-`termlisp-load' reads top-level forms through `load-read-function' and
-hands the unambiguous `(let MONAD ...)' shape to the term-lisp
-evaluator, leaving an ordinary `(let BINDINGS ...)' to elisp."
+(ert-deftest tl-load-entry-runs-a-top-level-monadic-let ()
+  "The `termlisp-load' entry point also runs a top-level monadic `let'.
+A `.tls' file is term-lisp source all the way down: `let' is not read as
+an Emacs Lisp special form here, so the monadic spelling is just the
+language's own."
   (let* ((file (tl-test--tls-file
                 (concat "(let MaybeDict ((x (Just 1))) (monad-return MaybeDict (+ x 1)))\n"
                         "(define (lib-answer) 42)")))

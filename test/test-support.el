@@ -107,8 +107,9 @@ must switch `:coverage' on."
   "Rename the ?N variables of DATUM to %1 %2 ... in first-appearance order.
 The numbering `tl-type-to-datum' assigns follows traversal order, which
 is an implementation detail; assertions are written against the stable
-spelling instead.  `?N' cannot be written in the test source at all,
-because the reader would take it for a character literal."
+spelling instead.  A `?N' symbol is ordinary term-lisp syntax now, but
+it is still not spelled in an assertion, because the reader hands it
+back verbatim and the numbering is what is being abstracted."
   (let ((tbl (make-hash-table :test #'equal))
         (n 0))
     (cl-labels ((go (x)

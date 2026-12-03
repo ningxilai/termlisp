@@ -199,6 +199,7 @@ with the program."
      ((and (consp form) (eq (car form) ':)) (tl-register-signature env form) form)
      ((and (consp form) (eq (car form) 'class)) (tl-register-class env form) form)
      ((and (consp form) (eq (car form) 'instance)) (tl-register-instance env form) form)
+     ((and (consp form) (eq (car form) 'macro)) form)
      ((and (consp form) (eq (car form) 'define))
       (let ((target (cadr form)))
         (if (and (consp target) (gethash (car target) (tl-env-method-env env)))

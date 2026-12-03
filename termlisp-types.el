@@ -48,6 +48,7 @@
 (declare-function tl-desugar-monad-when "termlisp-eval" (form))
 (declare-function tl-desugar-list "termlisp-eval" (form))
 (declare-function tl-rewrite-desugar "termlisp-eval" (env form))
+(declare-function tl-expand-forms "termlisp-eval" (env forms))
 ;; Defined by termlisp-nbe, which loads after this file because it
 ;; requires it: declared here so `tl-preserve-check' can bind it
 ;; around the comparison it makes, with the same reduction a checked
@@ -1188,10 +1189,10 @@ remembered, so it is never mistaken for something the program answered."
 
 (defun tl-goal--readable (datum)
   "Return DATUM with numbered metavariables spelled `t1', `t2', ...
-A `?1' symbol prints as `\\?1' because `?1' is the reader's character
-syntax, so handing the datum straight back would show a goal in spelling
-the reader re-reads as a character rather than as the variable it stood
-for."
+`tl-type-to-datum' names a metavariable `?1'.  The goal prints it as
+`t1' instead, so a message about a goal cannot be confused with source
+code at a glance -- `?1' is an ordinary symbol the reader hands back
+verbatim, and a reader cannot tell it was invented rather than typed."
   (cond
    ((symbolp datum)
     (let ((name (symbol-name datum)))
@@ -1308,17 +1309,6 @@ see."
       (dolist (name (termlisp--declared-names form))
         (when (symbolp name) (puthash name t tbl))))
     tbl))
-
-(defun termlisp-collect-file-forward-names (file)
-  "Return a hash of the names FILE declares, or nil if FILE cannot be read.
-FILE may be an ordinary Emacs Lisp file whose top-level forms are
-term-lisp declarations wrapped in the `datatype'/`define' macros.  A
-file that uses reader syntax the term-lisp reader rejects yields nil
-rather than a parse error: guessing at forward references is an
-optimization, and refusing to load over it would be the wrong trade."
-  (condition-case nil
-      (termlisp-collect-forward-names (termlisp-parse-file file))
-    (error nil)))
 
 (defun tl-forward--declare (env name generalized)
   "Record NAME's registration in ENV for the batch's linking pass.
@@ -2345,13 +2335,17 @@ here; see `tl-register-class'."
      ((and (consp form) (eq (car form) 'define)) (tl-typecheck-define env form))
      ((and (consp form) (eq (car form) 'class)) (tl-register-class env form))
      ((and (consp form) (eq (car form) 'instance)) (tl-register-instance env form))
+     ;; Macro definitions are consumed by `tl-expand-forms' before the
+     ;; checker sees a program.  A caller that hands one straight here is
+     ;; declaring syntax, not a value, so there is nothing to infer.
+     ((and (consp form) (eq (car form) 'macro)) nil)
      (t (let ((r (tl-infer (cons nil env) form)))
           (tl-close-constraints env nil tl-infer-constraints (cdr r) t)
           (car r))))))
 
 (defun termlisp-typecheck-def (env string)
   "Typecheck all top-level forms in STRING into ENV.  Return ENV."
-  (let* ((forms (termlisp-parse string))
+  (let* ((forms (tl-expand-forms env (termlisp-parse string)))
          (tl-infer-forward-names (termlisp-collect-forward-names forms))
          (tl-infer-forward-vars (or tl-infer-forward-vars
                                     (make-hash-table :test #'eq)))
