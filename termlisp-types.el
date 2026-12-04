@@ -47,6 +47,7 @@
 (declare-function tl-desugar-monad-and "termlisp-eval" (form))
 (declare-function tl-desugar-monad-when "termlisp-eval" (form))
 (declare-function tl-desugar-list "termlisp-eval" (form))
+(declare-function tl-case-clauses "termlisp-eval" (form))
 (declare-function tl-rewrite-desugar "termlisp-eval" (env form))
 (declare-function tl-expand-forms "termlisp-eval" (env forms))
 ;; Defined by termlisp-nbe, which loads after this file because it
@@ -1147,6 +1148,10 @@ statement and data forms the Aldor lowering emits.")
         (if rule
             (funcall rule env (cons 'Let (cdr expr)))
           (tl-infer env (tl-desugar-let expr))))))
+   ;; A case expression is a match, not a call: its clauses are patterns
+   ;; and bodies, and every body has to agree on the result type.
+   ((and (consp expr) (eq (car expr) 'case))
+    (tl-infer-case env expr))
    ;; `(list e...)' is variadic, so it carries no scheme of its own.  Expand
    ;; it to nested `Cons' applications (as the evaluator does in `tl-run')
    ;; and infer the result, which gives `list' an arity-indexed type at every
@@ -1477,6 +1482,63 @@ the body, and by nothing further out."
                                    ptypes)))
         (setq ty (tl-tarrow pt ty)))
       (cons ty bindings))))
+
+(defun tl-infer-case (env expr)
+  "Infer the type of the case expression EXPR.
+The scrutinee is inferred once, and each clause's pattern is checked
+against that same type.  A pattern that binds a variable gives it the
+scrutinee's type at that position, so a body cannot quietly use a
+`Just Int' as a `Just String'.  Every clause body must agree on one
+result type, which is the type of the whole expression."
+  (let* ((parsed (tl-case-clauses expr))
+         (scrutinee (car parsed))
+         (clauses (cdr parsed))
+         (rs (tl-infer env scrutinee))
+         (bindings (cdr rs))
+         (scrutinee-type (tl-apply-bindings (car rs) bindings))
+         (result (tl-fresh-tvar)))
+    (unless clauses
+      (signal 'termlisp-type-error '("case requires at least one clause")))
+    (dolist (clause clauses)
+      ;; A clause binds its pattern's variables at a fresh level, so a
+      ;; `let' inside the body cannot generalize one of them: they stand
+      ;; for one value the scrutinee already had, not for a scheme.
+      (let ((tl-current-level (1+ tl-current-level)))
+        (let* ((pattern (car clause))
+               (body (cadr clause))
+               (r (tl-infer-pattern
+                   (tl-zonk-env env bindings)
+                   pattern
+                   (tl-apply-bindings scrutinee-type bindings)))
+               (binds (car r)))
+          ;; The pattern's own unifier joins the shared substitution
+          ;; before the body is read, and the body's joins it after;
+          ;; both `setq's write the outer binding, which the next clause
+          ;; and the answer then see.
+          (setq bindings (tl-compose-bindings bindings (cdr r)))
+          (let* ((binds-z (mapcar (lambda (cell)
+                                    (cons (car cell)
+                                          (tl-apply-bindings (cdr cell)
+                                                             bindings)))
+                                  binds))
+                 (env2 (tl-tenv-extend env binds-z))
+                 (rb (tl-infer (tl-zonk-env env2 bindings) body)))
+            (setq bindings (tl-compose-bindings bindings (cdr rb)))
+            (let* ((body-type (tl-apply-bindings (car rb) bindings))
+                   (target (tl-apply-bindings result bindings))
+                   (u (tl-unify-types result body-type bindings)))
+              (unless (car u)
+                (signal 'termlisp-type-error
+                        (list
+                         (format "Case clauses have inconsistent types%s"
+                                 (condition-case nil
+                                     (format
+                                      "\n  the earlier clauses give: %s\n  this clause gives:  %s"
+                                      (tl-type-text (tl-type-to-datum target))
+                                      (tl-type-text (tl-type-to-datum body-type)))
+                                   (error ""))))))
+              (setq bindings (cdr u)))))))
+    (cons (tl-apply-bindings result bindings) bindings)))
 
 (defun tl-method-scheme-for (env sym)
   "Return the class-method scheme for SYM in ENV, or nil if not a method.

@@ -1451,5 +1451,66 @@ file called NAME."
   "(set-to-list (set-symmetric-difference (set-from-list (list 1 2)) (set-from-list (list 2 3 4))))"
   "(Cons 1 (Cons 3 (Cons 4 Nil)))" '(:type-check t))
 
+;;; Idris2-flavoured syntax: case, sequential let, if-then-else, hints
+
+;; `case' is an expression form, not a macro: its alternatives are
+;; patterns.  The two spellings below are the same form; `of' and `=>'
+;; are the Idris2 words, and a two-element `(PATTERN BODY)' clause is
+;; the plain Lisp spelling.
+(tl-test-eval tl-case-maybe-just
+  "(case (Just 1) ((Just x) (+ x 1)) (Nothing 0))" "2")
+(tl-test-eval tl-case-maybe-nothing
+  "(case Nothing ((Just x) (+ x 1)) (Nothing 0))" "0")
+(tl-test-eval tl-case-of-and-arrow
+  "(case (Just 2) of ((Just x) => (* x 2)) (Nothing => 0))" "4")
+(tl-test-eval tl-case-list
+  "(case (Cons 1 (Cons 2 Nil)) (Nil 0) ((Cons x xs) x))" "1")
+(tl-test-eval tl-case-bool
+  "(case False (True \"yes\") (False \"no\"))" "no")
+(tl-test-eval tl-case-nested-pattern
+  "(case (Pair (Just 3) 4) ((Pair (Just x) y) (+ x y)) ((Pair Nothing y) y))"
+  "7")
+(tl-test-eval tl-case-literal
+  "(case 2 ((:literal 1) \"one\") ((:literal 2) \"two\") (_ \"other\"))"
+  "two")
+(tl-test-eval tl-case-sees-enclosing-locals
+  "(define (f n m) (case m ((Just y) (+ n y)) (Nothing n)))\n(f 10 (Just 5))"
+  "15")
+(tl-test-eval tl-case-typechecks
+  "(case (Just 1) ((Just x) (+ x 1)) (Nothing 0))" "2" '(:type-check t))
+(tl-test-eval tl-case-elaborates
+  "(case (Just 1) ((Just x) (+ x 1)) (Nothing 0))" "2" '(:elaborate t))
+(tl-test-reject tl-case-refuses-mismatched-branches
+  "(case (Just 1) ((Just x) x) (Nothing \"s\"))"
+  "Case clauses have inconsistent types" '(:type-check t))
+(tl-test-reject tl-case-refuses-a-non-exhaustive-match
+  "(case Nothing ((Just x) x))" "No matching clause for case")
+;; The scrutinee's type is shared by every clause: a generic `Maybe a'
+;; cannot be narrowed to `Int' by one clause and still accept a `String'
+;; at the call site.
+(tl-test-reject tl-case-keeps-the-scrutinee-type
+  "(define (f m) (case m ((Just x) x) (Nothing 0)))\n(f (Just \"s\"))"
+  "Cannot apply f" '(:type-check t))
+
+;; `let*' is the sequential spelling: each binding sees the ones before
+;; it, which is what Idris's `let ... in' means.  The ordinary `let'
+;; stays parallel.
+(tl-test-eval tl-let-star-sequential
+  "(let* ((x 1) (y (+ x 1))) y)" "2")
+(tl-test-eval tl-let-star-pattern
+  "(let* (((Just x) (Just 2)) (y (+ x 1))) y)" "3")
+(tl-test-eval tl-let-star-empty
+  "(let* () 5)" "5")
+(tl-test-eval tl-let-star-body-sequencing
+  "(let* ((x 1)) x (+ x 1))" "2")
+(tl-test-eval tl-let-star-under-type-check
+  "(let* ((x 1) (y (+ x 1))) y)" "2" '(:type-check t))
+
+(tl-test-eval tl-if-then-else-true "(if-then-else True 1 2)" "1")
+(tl-test-eval tl-if-then-else-false "(if-then-else False 1 2)" "2")
+(tl-test-eval tl-assert-is-erased "(assert 7)" "7")
+(tl-test-eval tl-assert-total-is-erased "(assert_total 8)" "8")
+(tl-test-eval tl-assert-smaller-is-erased "(assert_smaller 1 9)" "9")
+
 (provide 'prelude-test)
 ;;; prelude-test.el ends here

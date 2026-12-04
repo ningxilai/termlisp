@@ -477,6 +477,17 @@ are expanded where expressions stand, not where patterns do."
                   (mapcar (lambda (body) (tl-expand-expr env body))
                           (cddr form)))))
      (t form)))
+   ((eq (car form) 'case)
+    ;; Patterns are not expressions, so only the scrutinee and the clause
+    ;; bodies are walked.  The result uses the uniform spelling even when
+    ;; the source wrote `of' or `=>'.
+    (let ((parsed (tl-case-clauses form)))
+      (cons 'case
+            (cons (tl-expand-expr env (car parsed))
+                  (mapcar (lambda (clause)
+                            (list (car clause)
+                                  (tl-expand-expr env (cadr clause))))
+                          (cdr parsed))))))
    ((eq (car form) 'do)
     (if (tl-do-has-dict-p form)
         (cons 'do
@@ -691,6 +702,51 @@ generalization at all."
       (push (cadr b) exprs))
     (cons (list 'lambda (nreverse names) (tl-seq-begin body))
           (nreverse exprs))))
+
+(defun tl-case-clauses (form)
+  "Return `(SCRUTINEE . CLAUSES)' for the case FORM.
+The surface spelling is
+
+  (case EXPR [of] (PATTERN BODY) ...)
+
+and each clause may also be written `(PATTERN => BODY)', the Idris2
+spelling.  The optional `of' is accepted for the same reason: it is the
+word that separates the scrutinee from the alternatives in Idris, and
+reading it costs nothing.  Every clause is returned in the uniform
+two-element shape `(PATTERN BODY)', so the evaluator, the checker and
+the elaborator can share one reading of the form."
+  (unless (and (consp form) (eq (car form) 'case))
+    (signal 'termlisp-eval-error (list (format "Not a case form: %S" form))))
+  (let* ((rest (cdr form))
+         (scrut (car rest))
+         (rest (cdr rest))
+         (rest (if (and (consp rest) (eq (car rest) 'of))
+                   (cdr rest)
+                 rest)))
+    (unless scrut
+      (signal 'termlisp-eval-error '("case requires a scrutinee")))
+    (unless rest
+      (signal 'termlisp-eval-error '("case requires at least one clause")))
+    (cons scrut
+          (mapcar
+           (lambda (clause)
+             (cond
+              ;; (PATTERN BODY)
+              ((and (consp clause)
+                    (consp (cdr clause))
+                    (null (cddr clause)))
+               clause)
+              ;; (PATTERN => BODY)
+              ((and (consp clause)
+                    (consp (cdr clause))
+                    (consp (cddr clause))
+                    (null (cdddr clause))
+                    (eq (cadr clause) '=>))
+               (list (car clause) (caddr clause)))
+              (t
+               (signal 'termlisp-eval-error
+                       (list (format "Malformed case clause: %S" clause))))))
+           rest))))
 
 (defun tl-desugar-list (form)
   "Desugar FORM `(list EXPR...)' into nested `Cons' applications.
@@ -1022,6 +1078,28 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                 (setq control (if (tl-monad-let-p control)
                                   (tl-desugar-monad-let control)
                                 (tl-desugar-let control))))
+               ((eq head 'case)
+                (let* ((parsed (tl-case-clauses control))
+                       (scrutinee (car parsed))
+                       (clauses
+                        (mapcar
+                         (lambda (clause)
+                           (tl-make-clause
+                            'case
+                            (tl-compile-lambda-params
+                             (list (car clause)) termlisp--current-env)
+                            (cadr clause)))
+                         (cdr parsed)))
+                       (step (tl-apply-clauses
+                              clauses
+                              (list (tl-make-thunk scrutinee cenv))
+                              "case")))
+                  ;; A case body sees the clause's bindings and the
+                  ;; enclosing function's locals; the latter is what
+                  ;; distinguishes it from a top-level function body,
+                  ;; whose environment is only its parameters.
+                  (setq control (car step)
+                        cenv (append (cadr step) cenv))))
                ((eq head 'list)
                 (setq control (tl-desugar-list control)))
                ((eq head 'reduce)

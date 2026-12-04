@@ -606,3 +606,28 @@
 (macro (when 'True body) body)
 (macro (when 'False body) `Unit)
 (macro (when test body) `(if ,test ,body Unit))
+
+;; Idris2-flavoured syntax.  `case' itself is a form of the evaluator and
+;; the checker, not a macro -- see the README -- because its alternatives
+;; are patterns rather than expressions.  The rest are macros:
+;;
+;;   (let* ((x e) (y f)) body)      sequential `let', Idris's `let ... in'
+;;   (if-then-else test then else)  Idris's `if ... then ... else'
+;;   (assert e) (assert_total e)    termination/assurance hints, erased
+;;   (assert_smaller smaller e)     at run time: the hints do not change
+;;                                  the value, and termlisp has no
+;;                                  termination checker to consult.
+;;
+;; `let*' is written one binding at a time: the expansion contains a
+;; recursive `(let* rest body)', which the expander visits next, so the
+;; macro never needs a loop of its own.  The first clause is the empty
+;; binding list; the second clause is the step.
+(macro (let* (:literal ()) (:list body)) `(let () ,@body))
+(macro (let* bindings (:list body))
+  `(let (,(code-head bindings)) (let* ,(code-tail bindings) ,@body)))
+
+(macro (if-then-else test then else) `(if ,test ,then ,else))
+
+(macro (assert value) value)
+(macro (assert_total value) value)
+(macro (assert_smaller smaller value) value)

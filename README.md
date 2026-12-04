@@ -235,7 +235,9 @@ definition is a type error naming it. A name no form declares remains
 an error at the point it is mentioned.
 
 A definition is *a list of patterns plus a body*, not a lambda applied to
-patterns. There is no separate `match` form:
+patterns. A `define` is not a lambda applied to patterns; `case` is the
+expression-level matcher and is described under
+[Expressions](#expressions):
 
 ```lisp
 (datatype Bool (True) (False))
@@ -264,7 +266,7 @@ keeps straight. Ordinary datatypes are untouched by any of this:
 
 ### Expressions
 
-Application is the ordinary `(f a b)`. Beyond it there are seven forms,
+Application is the ordinary `(f a b)`. Beyond it there are eight forms,
 all handled by `tl-run` (`termlisp-eval.el:561`):
 
 | form | meaning |
@@ -273,6 +275,7 @@ all handled by `tl-run` (`termlisp-eval.el:561`):
 | `(let ((PATTERN V) ...) BODY)` | **parallel** bindings, then `BODY` |
 | `(let MONAD ((PATTERN E) ...) BODY)` | **sequential** monadic bindings, then a monadic `BODY` |
 | `(do (x <- EXPR) ... EXPR)` | monadic sequencing; a final `(return EXPR)` is optional |
+| `(case EXPR [of] (PATTERN BODY) ...)` | pattern match on a value; `(PATTERN => BODY)` is the Idris2 clause spelling |
 | `(list a b c)` | sugar for `(Cons a (Cons b (Cons c Nil)))` |
 | `(reduce TERM)` | unfold `TERM` under the environment's rewrite rules — the term is read as a term, not evaluated |
 | `(if COND A B)` | not a form — `if` is an ordinary multi-clause function |
@@ -312,6 +315,30 @@ the new scope, so the second binding cannot use the first:
 
 Write a `let` per step if you need sequencing, or use `do`. `BODY` may
 contain several expressions; the last one is the value.
+
+**`case` matches an expression.** A definition's clauses match its
+arguments; `case` does the same for one value inside any expression:
+
+```lisp
+(case (Just 1) ((Just x) (+ x 1)) (Nothing 0))   ; 2
+(case (Cons 1 (Cons 2 Nil)) (Nil 0) ((Cons x xs) x)) ; 1
+```
+
+The Idris2 spelling is accepted too, with `of` after the scrutinee and
+`=>` inside each clause:
+
+```lisp
+(case (Just 2) of
+  ((Just x) => (* x 2))
+  (Nothing  => 0))                                ; 4
+```
+
+The scrutinee is inferred once, each pattern is checked against that
+type, and every clause body must agree on the result type. A failed
+match is the same runtime `No matching clause` error a `define` clause
+reports. `case` is a form rather than a macro because its alternatives
+are patterns, not expressions; a macro would have to quote and re-read
+them. `BODY` is a single expression, as in a `define` clause.
 
 **`do` and the monad dictionary.** Every step is `(NAME <- EXPR)` or a
 bare action, and the last statement is the block's result — `(return
@@ -537,6 +564,24 @@ decided at expansion instead, which is why `(when True 1)` answers `1`:
 (unless False 1) => 1
 (unless True 1)  => Unit
 ```
+
+The prelude also carries the Idris2-flavoured syntax that can be built
+from code alone. `let*` is the sequential `let ... in` spelling: each
+binding's right-hand side sees the bindings before it, where an ordinary
+`let` is parallel. The bindings are patterns, exactly as in `let`:
+
+```lisp
+(let* ((x 1) (y (+ x 1))) y)                  ; 2
+(let* (((Just n) (Just 41)) (m (+ n 1))) m)   ; 42
+```
+
+`if-then-else` is Idris's `if ... then ... else` word order, expanding
+to the prelude's two-clause `if`. The `assert` family is erased at run
+time: `(assert e)` and `(assert_total e)` are `e`, and
+`(assert_smaller smaller e)` is `e`. They are the places to say what a
+termination checker would need to know; termlisp has no such checker,
+so the hints change nothing and only document intent. `case`, which
+cannot be a macro, is in the expression table above.
 
 ### Patterns
 

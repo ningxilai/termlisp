@@ -1237,3 +1237,33 @@ syntax and gives the language a user macro system in the Lux shape.
   expanding to an `if` whose untaken arm is `Unit`.
 - [x] Gates: `make test` green, `make compile` 0 warnings, checkdoc
   multiset zero new.
+
+## Round: Idris2-style syntax sugar
+
+- [x] **`case` is a core form, not a macro** — `(case E (PAT BODY) ...)`
+  matches one value inside any expression, and the Idris2 spelling
+  `(case E of ((PAT => BODY) ...))` is accepted too.  `tl-case-clauses`
+  is the one parser shared by the evaluator, the checker and the
+  elaborator; patterns are never expanded and each clause body is read
+  with the enclosing bindings appended, so it still sees local
+  variables.  `tl-infer-case` infers the scrutinee once and makes every
+  clause share that type; the clause bodies unify to one result type.
+  All of them are collected into the shared in-place substitution.
+- [x] **`let*`** — the sequential `let ... in` spelling as a prelude
+  pattern macro.  Each binding's right-hand side can use the bindings
+  before it, where an ordinary `let` is parallel.  Bindings are
+  patterns, and the body may hold several expressions.  The empty
+  binding list matches with `(:literal ())`, and the step clause uses
+  `code-head`/`code-tail` to expand one binding at a time, so the macro
+  needs no loop.
+- [x] **`if-then-else`** — Idris's word order, expanding to the prelude's
+  two-clause `if`.
+- [x] **The `assert` family** — `(assert e)` and `(assert_total e)` erase
+  to `e`; `(assert_smaller smaller e)` erases to `e`.  They mark the
+  places a termination checker would consult, but termlisp has no such
+  checker, so they only record intent.
+- [x] **README** — the expression table grows to eight forms, `case`
+  gets its own section, and the prelude syntax is documented next to
+  `when`/`unless`; the old "no separate match form" wording now points
+  at `case`.
+- [x] Gates: `make test` green (825), `make compile` 0 warnings.
