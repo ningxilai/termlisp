@@ -897,6 +897,19 @@ the exact tower pays for Calc. The R6RS surface also includes
 `inexact->exact`, `quotient`, `remainder`, `modulo`, `number->string`
 and `string->number`.
 
+The arithmetic, comparison and boolean operators are variadic in the
+Lisp tradition, not just binary. `(+ 1 2 3 4)` is `10`, `(+)` is `0`,
+`(*)` is `1`, `(- 10 1 2)` is `7`, `(/ 2)` is the reciprocal `1/2`,
+`(< 1 2 3)` chains like Scheme's, and `(gcd 12 18 24)` and
+`(lcm 4 6 8)` fold. `and`/`or` take any number of `Bool`s (and
+short-circuit), `append`/`string-append` fold, and the identities are
+Scheme's: `(and)` is `True`, `(or)` is `False`, `(gcd)` is `0`,
+`(lcm)` is `1`. A two-operand call is exactly the curried definition
+the prelude writes; a longer call is rewritten into nested two-operand
+calls before checking and running, just as `list` is rewritten into
+`Cons` applications below. A local binding shadows the operator, so a
+lambda parameter named `+` keeps its own arity.
+
 Variadic `list` has no fixed arity to express as a curried arrow, so it is
 expanded to nested `Cons` applications in both the evaluator and the type
 checker — the same trick Coalton uses for `make`/`make-list`. It therefore

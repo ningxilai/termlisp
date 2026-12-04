@@ -1304,6 +1304,17 @@ syntax and gives the language a user macro system in the Lux shape.
   join the Aldor type names, and builtin schemes cover the new verbs;
   as with native numeric literals, the tower's value-level hierarchy is
   not claimed as subtyping by HM.
+- [x] **Variadic operators** — `+`, `-`, `*`, `/`, `<`, `<=`, `>`,
+  `>=`, `=`, `min`, `max`, `gcd`, `lcm`, `and`, `or`, `append`,
+  `list-append` and `string-append` now take Scheme's operand counts,
+  with Scheme's identities (`(+)` is `0`, `(*)` is `1`, `(and)` is
+  `True`, `(or)` is `False`, `(gcd)` is `0`, `(lcm)` is `1`).  A call
+  longer than two operands is rewritten into nested two-operand calls
+  before checking and running, exactly as `list` becomes `Cons`
+  applications; a two-operand call still reaches the curried
+  definition, so `(foldl + 0 xs)` is unchanged.  A locally bound name
+  shadows the operator.
 - [x] **README** — the literal table gains rationals and complexes, and
-  a section documents the R6RS predicates, arithmetic and conversions.
-- [x] Gates: `make test` green (868), `make compile` 0 warnings.
+  a section documents the R6RS predicates, arithmetic, conversions and
+  the variadic operand counts.
+- [x] Gates: `make test` green (912), `make compile` 0 warnings.

@@ -311,6 +311,71 @@
 (tl-test-reject tl-tower-quotient-by-zero "(quotient 1 0)" "Division by zero"
                 '(:type-check t))
 
+;;; Scheme-style variadic operators
+
+;; Lisp's operators take any number of operands.  The two-operand case
+;; is what the prelude spells, and a longer call is rewritten into
+;; nested two-operand calls before checking and before running, so the
+;; static and dynamic answers are the same answer.
+(tl-test-eval tl-variadic-sum "(+ 1 2 3 4)" "10" '(:type-check t))
+(tl-test-eval tl-variadic-sum-empty "(+)" "0" '(:type-check t))
+(tl-test-eval tl-variadic-sum-one "(+ 5)" "5" '(:type-check t))
+(tl-test-eval tl-variadic-product "(* 2 3 4)" "24" '(:type-check t))
+(tl-test-eval tl-variadic-product-empty "(*)" "1" '(:type-check t))
+(tl-test-eval tl-variadic-difference "(- 10 1 2)" "7" '(:type-check t))
+(tl-test-eval tl-variadic-negate "(- 5)" "-5" '(:type-check t))
+(tl-test-eval tl-variadic-division "(/ 24 2 3)" "4" '(:type-check t))
+(tl-test-eval tl-variadic-reciprocal "(/ 2)" "1/2" '(:type-check t))
+(tl-test-eval tl-variadic-exact-sum "(+ 1/2 1/3 1/6)" "1" '(:type-check t))
+(tl-test-eval tl-variadic-exact-product "(* 1/2 2 3)" "3" '(:type-check t))
+(tl-test-eval tl-variadic-exact-division "(/ 1 2 3)" "1/6" '(:type-check t))
+(tl-test-eval tl-variadic-less "(< 1 2 3)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-less-fails "(< 1 3 2)" "False" '(:type-check t))
+(tl-test-eval tl-variadic-less-equal "(<= 1 1 2)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-greater "(> 3 2 1)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-greater-equal "(>= 3 3 1)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-equal "(= 1 1 1)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-equal-fails "(= 1 1 2)" "False" '(:type-check t))
+(tl-test-eval tl-variadic-equal-crosses "(= 1 1.0 2/2)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-min "(min 3 1 2)" "1" '(:type-check t))
+(tl-test-eval tl-variadic-max "(max 3 1 2)" "3" '(:type-check t))
+(tl-test-eval tl-variadic-gcd "(gcd 12 18 24)" "6" '(:type-check t))
+(tl-test-eval tl-variadic-gcd-empty "(gcd)" "0" '(:type-check t))
+(tl-test-eval tl-variadic-lcm "(lcm 4 6 8)" "24" '(:type-check t))
+(tl-test-eval tl-variadic-lcm-empty "(lcm)" "1" '(:type-check t))
+(tl-test-eval tl-variadic-and "(and True True True)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-and-fails "(and True False True)" "False" '(:type-check t))
+(tl-test-eval tl-variadic-or "(or False False True)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-or-fails "(or False False False)" "False" '(:type-check t))
+(tl-test-eval tl-variadic-and-empty "(and)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-or-empty "(or)" "False" '(:type-check t))
+(tl-test-eval tl-variadic-and-one "(and True)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-or-one "(or False)" "False" '(:type-check t))
+(tl-test-eval tl-variadic-append
+              "(append (Cons 1 Nil) (Cons 2 Nil) (Cons 3 Nil))"
+              "(Cons 1 (Cons 2 (Cons 3 Nil)))" '(:type-check t))
+(tl-test-eval tl-variadic-append-empty "(eq (append) Nil)" "True" '(:type-check t))
+(tl-test-eval tl-variadic-string-append
+              "(string-append \"a\" \"b\" \"c\")" "abc" '(:type-check t))
+(tl-test-eval tl-variadic-string-append-empty
+              "(eq (string-append) \"\")" "True" '(:type-check t))
+;; A local binding shadows the operator, so its own arity is the
+;; function's, not the rewrite's.
+(tl-test-eval tl-variadic-shadowing
+              "(let ((+ (lambda (a b) (- a b)))) (+ 5 3))" "2" '(:type-check t))
+;; Arity errors are raised before either checker or evaluator sees the
+;; rewritten form, so the message names the operator the user wrote.
+(tl-test-reject tl-variadic-difference-arity "(-)" "- expects at least one argument"
+                '(:type-check t))
+(tl-test-reject tl-variadic-division-arity "(/)" "/ expects at least one argument"
+                '(:type-check t))
+(tl-test-reject tl-variadic-comparison-arity "(< 1)"
+                "< expects at least 2 arguments" '(:type-check t))
+(tl-test-reject tl-variadic-equality-arity "(= 1)"
+                "= expects at least 2 arguments" '(:type-check t))
+(tl-test-reject tl-variadic-min-arity "(min)"
+                "min expects at least 1 argument" '(:type-check t))
+
 ;;; The aldor--.hs skeleton: six mutually recursive trees
 
 ;; `~/aldor--.hs' is the Haskell sketch of an Aldor interpreter's AST:

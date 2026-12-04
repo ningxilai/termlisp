@@ -47,6 +47,9 @@
 (declare-function tl-desugar-monad-and "termlisp-eval" (form))
 (declare-function tl-desugar-monad-when "termlisp-eval" (form))
 (declare-function tl-desugar-list "termlisp-eval" (form))
+(declare-function tl-nary-expansion "termlisp-eval" (form))
+;; Sentinel defined in termlisp-eval, which loads after this file.
+(defvar tl--nary-no-rewrite)
 (declare-function tl-case-clauses "termlisp-eval" (form))
 (declare-function tl-rewrite-desugar "termlisp-eval" (env form))
 (declare-function tl-expand-forms "termlisp-eval" (env forms))
@@ -1165,6 +1168,16 @@ statement and data forms the Aldor lowering emits.")
    ;; call site and enforces element homogeneity.
    ((and (consp expr) (eq (car expr) 'list))
     (tl-infer env (tl-desugar-list expr)))
+   ;; Scheme-style variadic operators.  A call with more operands than
+   ;; the prelude's two-operand definition takes is rewritten into nested
+   ;; two-operand calls, so every intermediate step has an ordinary HM
+   ;; type and the result agrees with what the evaluator runs.  A local
+   ;; binding shadows the operator and is left alone, as in `tl-run'.
+   ((and (consp expr)
+         (symbolp (car expr))
+         (not (assq (car expr) (tl-tenv-locals env)))
+         (not (eq (tl-nary-expansion expr) tl--nary-no-rewrite)))
+    (tl-infer env (tl-nary-expansion expr)))
    ;; `reduce TERM' evaluates to TERM's normal form, and a normal form
    ;; has the type TERM had: that is preservation, which `rewrite' is
    ;; the form that has to prove for a rule it adds.  The argument is

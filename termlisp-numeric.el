@@ -759,6 +759,15 @@ false of a string, not an error -- from an arithmetic operator."
               (list (format "%s expects a number, got %S" name x))))
     x))
 
+(defun tl--tower--numbers (args name)
+  "Check that every element of ARGS is a tower number.
+NAME names the caller in the first type error."
+  (dolist (x args)
+    (unless (tl-num-number-p x)
+      (signal 'termlisp-type-error
+              (list (format "%s expects numbers, got %S" name x)))))
+  args)
+
 (defun tl--tower--two (args name)
   "Check that ARGS holds two numbers, returning them as a cons.
 NAME names the caller."
@@ -766,11 +775,30 @@ NAME names the caller."
     (signal 'termlisp-type-error
             (list (format "%s expects 2 arguments, got %d"
                           name (length args)))))
-  (dolist (x args)
-    (unless (tl-num-number-p x)
-      (signal 'termlisp-type-error
-              (list (format "%s expects numbers, got %S" name x)))))
+  (tl--tower--numbers args name)
   (cons (nth 0 args) (nth 1 args)))
+
+(defun tl--tower--fold-left (args init op)
+  "Fold ARGS left-associatively with binary OP, starting from INIT."
+  (let ((acc init))
+    (dolist (x args acc)
+      (setq acc (funcall op acc x)))))
+
+(defun tl--tower--chain (args name test)
+  "Return `True' when TEST holds for every adjacent pair in ARGS.
+NAME names the caller in arity and type errors; TEST is the two-operand
+predicate.  Scheme's comparison operators need at least two operands."
+  (tl--tower--numbers args name)
+  (when (< (length args) 2)
+    (signal 'termlisp-type-error
+            (list (format "%s expects at least 2 arguments" name))))
+  (let ((ok t)
+        (rest args))
+    (while (and ok (cdr rest))
+      (unless (funcall test (car rest) (cadr rest))
+        (setq ok nil))
+      (setq rest (cdr rest)))
+    (tl-bool ok)))
 
 (defun tl--tower--real (args name)
   "Check that ARGS holds one real number, returning it.
@@ -817,55 +845,51 @@ NAME names the caller."
 ;; The ordinary arithmetic operators, now over the whole tower.  The
 ;; fixnum fast path is `tl-num-*' at the bottom of the file, so these
 ;; registrations only widen what the same names already accepted.
+;; Scheme-style variadic arithmetic.  Two operands stay the common
+;; case; the folds and chains make a first-class operator (`foldl + ...')
+;; and a direct n-ary call agree.
 (tl-register-builtin
  '+
  (lambda (args)
-   (let ((p (tl--tower--two args '+)))
-     (tl-num-add (car p) (cdr p)))))
+   (tl--tower--numbers args '+)
+   (tl--tower--fold-left args 0 #'tl-num-add)))
 (tl-register-builtin
  '-
  (lambda (args)
-   (unless (memq (length args) '(1 2))
-     (signal 'termlisp-type-error
-             (list (format "- expects 1 or 2 arguments, got %d"
-                           (length args)))))
-   (dolist (x args)
-     (unless (tl-num-number-p x)
-       (signal 'termlisp-type-error
-               (list (format "- expects numbers, got %S" x)))))
-   (if (cdr args)
-       (tl-num-sub (nth 0 args) (nth 1 args))
-     (tl-num-neg (nth 0 args)))))
+   (tl--tower--numbers args '-)
+   (cond ((null args)
+          (signal 'termlisp-type-error '("- expects at least one argument")))
+         ((null (cdr args)) (tl-num-neg (car args)))
+         (t (tl--tower--fold-left (cdr args) (car args) #'tl-num-sub)))))
 (tl-register-builtin
  '*
  (lambda (args)
-   (let ((p (tl--tower--two args '*)))
-     (tl-num-mul (car p) (cdr p)))))
+   (tl--tower--numbers args '*)
+   (tl--tower--fold-left args 1 #'tl-num-mul)))
 (tl-register-builtin
  '/
  (lambda (args)
-   (let ((p (tl--tower--two args '/)))
-     (tl-num-div (car p) (cdr p)))))
+   (tl--tower--numbers args '/)
+   (cond ((null args)
+          (signal 'termlisp-type-error '("/ expects at least one argument")))
+         ((null (cdr args)) (tl-num-div 1 (car args)))
+         (t (tl--tower--fold-left (cdr args) (car args) #'tl-num-div)))))
 (tl-register-builtin
  '<
  (lambda (args)
-   (let ((p (tl--tower--two args '<)))
-     (tl-bool (tl-num-less-p (car p) (cdr p))))))
+   (tl--tower--chain args '< #'tl-num-less-p)))
 (tl-register-builtin
  '<=
  (lambda (args)
-   (let ((p (tl--tower--two args '<=)))
-     (tl-bool (not (tl-num-less-p (cdr p) (car p)))))))
+   (tl--tower--chain args '<= (lambda (a b) (not (tl-num-less-p b a))))))
 (tl-register-builtin
  '>
  (lambda (args)
-   (let ((p (tl--tower--two args '>)))
-     (tl-bool (tl-num-less-p (cdr p) (car p))))))
+   (tl--tower--chain args '> (lambda (a b) (tl-num-less-p b a)))))
 (tl-register-builtin
  '>=
  (lambda (args)
-   (let ((p (tl--tower--two args '>=)))
-     (tl-bool (not (tl-num-less-p (car p) (cdr p)))))))
+   (tl--tower--chain args '>= (lambda (a b) (not (tl-num-less-p a b))))))
 (tl-register-builtin
  'num-eq
  (lambda (args)

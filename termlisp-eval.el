@@ -759,6 +759,113 @@ type."
     (dolist (x (reverse (cdr form)) acc)
       (setq acc (list 'Cons x acc)))))
 
+;;; Scheme-style variadic operators
+;;
+;; Lisp's arithmetic and boolean operators take any number of operands;
+;; the prelude and the primitives only need to spell the two-operand
+;; case because a curried language has no variadic arrow to give an
+;; n-ary function.  A call with more (or, where Scheme has an identity,
+;; fewer) operands is therefore rewritten into the nested two-operand
+;; calls inference and evaluation already understand, exactly as `list'
+;; is rewritten into `Cons' applications.  A two-operand call is left
+;; alone, so the rewrite terminates after one step.
+
+(defconst tl-nary-operators
+  '(+ * - / < <= > >= = min max gcd lcm and or append list-append
+    string-append)
+  "Operators whose calls are variadic in the Scheme sense.
+See `tl-nary-expansion'.")
+
+(defconst tl--nary-no-rewrite 'tl--nary-no-rewrite
+  "Sentinel returned by `tl-nary-expansion' when a form stands as written.")
+
+(defun tl-nary--fold (op args)
+  "Fold ARGS left-associatively with the binary operator OP."
+  (let ((acc (car args)))
+    (dolist (x (cdr args) acc)
+      (setq acc (list op acc x)))))
+
+(defun tl-nary--chain (op link args)
+  "Chain (OP A B), (OP B C), ... over ARGS, joining with LINK.
+Comparisons link through `and'; the boolean operators link through
+themselves so `or' keeps its short-circuit."
+  (if (null (cddr args))
+      (list op (car args) (cadr args))
+    (list link
+          (list op (car args) (cadr args))
+          (tl-nary--chain op link (cdr args)))))
+
+(defun tl-nary-expansion (form)
+  "Return FORM as nested two-operand calls, or `tl--nary-no-rewrite'.
+FORM is a call whose head is in `tl-nary-operators'.  A two-operand call
+is returned untouched; a longer one is folded (or chained through `and'
+for the comparisons), and a shorter one is padded with the operator's
+identity where Scheme defines one.  Arity errors are signalled here, so
+the checker and the evaluator give the same answer."
+  (if (not (and (consp form) (memq (car form) tl-nary-operators)))
+      tl--nary-no-rewrite
+    (let ((op (car form))
+          (args (cdr form))
+          (n (length (cdr form))))
+      (pcase op
+        ('+ (cond ((= n 0) 0)
+                  ((= n 1) (car args))
+                  ((= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '+ args))))
+        ('* (cond ((= n 0) 1)
+                  ((= n 1) (car args))
+                  ((= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '* args))))
+        ('- (cond ((= n 0)
+                   (signal 'termlisp-type-error
+                           '("- expects at least one argument")))
+                  ((<= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '- args))))
+        ('/ (cond ((= n 0)
+                   (signal 'termlisp-type-error
+                           '("/ expects at least one argument")))
+                  ((= n 1) (list '/ 1 (car args)))
+                  ((= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '/ args))))
+        ((or '< '<= '> '>= '=)
+         (cond ((< n 2)
+                (signal 'termlisp-type-error
+                        (list (format "%s expects at least 2 arguments" op))))
+               ((= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--chain op 'and args))))
+        ((or 'min 'max)
+         (cond ((= n 0)
+                (signal 'termlisp-type-error
+                        (list (format "%s expects at least 1 argument" op))))
+               ((<= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--fold op args))))
+        ('gcd (cond ((= n 0) 0)
+                    ((= n 1) (car args))
+                    ((= n 2) tl--nary-no-rewrite)
+                    (t (tl-nary--fold 'gcd args))))
+        ('lcm (cond ((= n 0) 1)
+                    ((= n 1) (car args))
+                    ((= n 2) tl--nary-no-rewrite)
+                    (t (tl-nary--fold 'lcm args))))
+        ('and (cond ((= n 0) 'True)
+                    ((= n 1) (list 'and (car args) 'True))
+                    ((= n 2) tl--nary-no-rewrite)
+                    (t (tl-nary--chain 'and 'and args))))
+        ('or (cond ((= n 0) 'False)
+                   ((= n 1) (list 'or (car args) 'False))
+                   ((= n 2) tl--nary-no-rewrite)
+                   (t (tl-nary--chain 'or 'or args))))
+        ((or 'append 'list-append)
+         (cond ((= n 0) 'Nil)
+               ((= n 1) (car args))
+               ((= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--fold op args))))
+        ('string-append
+         (cond ((= n 0) "")
+               ((= n 1) (car args))
+               ((= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--fold 'string-append args))))))))
+
 (defun tl-desugar-do-method (form)
   "Desugar `(do STMT...)' to `bind'/`return' class-method calls.
 The monad type is left to inference; the elaborator inserts the resolved
@@ -1116,6 +1223,13 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                           '("reduce takes exactly one term")))
                 (setq value (tl-reduce-term (car args) termlisp--current-env)
                       mode 'ret))
+               ;; A locally bound name shadows the operator: only a call
+               ;; that would reach the prelude/builtin is expanded.
+               ((and (symbolp head)
+                     (not (assq head cenv))
+                     (not (eq (tl-nary-expansion control)
+                              tl--nary-no-rewrite)))
+                (setq control (tl-nary-expansion control)))
                ((symbolp head)
                 (let ((cell (assq head cenv))
                       (global (assq head (tl-env-globals termlisp--current-env)))
