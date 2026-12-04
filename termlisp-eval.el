@@ -1023,6 +1023,14 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
            ((consp control)
             (let ((head (car control)) (args (cdr control)))
               (cond
+               ;; A rational or complex literal is a tower cons, which
+               ;; would otherwise look like an application of `frac' or
+               ;; `cplx'.  The reader produces exactly these shapes and
+               ;; no source can name the constructors, so they are
+               ;; self-evaluating; a quoted one is already the value.
+               ((and (fboundp 'tl-number-literal-p)
+                     (tl-number-literal-p control))
+                (setq value control mode 'ret))
                ((and (consp head) (eq (car head) 'lambda))
                 (let ((step (tl-apply-step
                              (tl-make-closure
@@ -2155,7 +2163,14 @@ NAME is the builtin's name, used in the message."
   (lambda (args) (tl-bool (stringp (tl--code-one args 'string?)))))
 
 (tl-register-builtin 'number?
-  (lambda (args) (tl-bool (numberp (tl--code-one args 'number?)))))
+  ;; `number?' is both a code predicate (a reader literal) and the R6RS
+  ;; predicate over the whole tower; the tower values cannot appear as
+  ;; code before a macro runs, so the wider test is safe here too.
+  (lambda (args)
+    (let ((x (tl--code-one args 'number?)))
+      (tl-bool (if (fboundp 'tl-num-number-p)
+                   (tl-num-number-p x)
+                 (numberp x))))))
 
 (tl-register-builtin 'symbol->string
   (lambda (args)

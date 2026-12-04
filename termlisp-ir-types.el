@@ -593,10 +593,58 @@ result is left unconstrained rather than aborting the whole program."
   (tl-register-builtin-type 'tl-bigfloat
     (tl-tscheme (list a) (tl-tarrow a (tl-tarrow (tl-tint) a)))))
 
+;;; R6RS-style number tower schemes.
+;;
+;; The tower is a value-level hierarchy, so these are as polymorphic as
+;; the tower's own constructors: a predicate answers Bool for anything,
+;; an accessor or conversion maps one tower value to another, and the
+;; constructors answer a fresh result.  No subtyping is claimed, because
+;; HM has none; what keeps the tower usable under `:type-check' is that
+;; the constructors are polymorphic, so a fraction or complex flows
+;; into a context that was written for `Int'.
+
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(number? complex? real? rational? integer?
+               exact? inexact? exact-integer? nan? infinite? finite?))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a (tl-tbool))))))
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(real-part imag-part numerator denominator magnitude angle
+               exact inexact exact->inexact inexact->exact))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a a)))))
+(let ((r (tl-fresh-tvar)))
+  (tl-register-builtin-type 'make-rational
+    (tl-tscheme (list r)
+                (tl-tarrow (tl-tint) (tl-tarrow (tl-tint) r)))))
+(let ((a (tl-fresh-tvar)) (r (tl-fresh-tvar)))
+  (dolist (n '(make-rectangular make-polar))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a r) (tl-tarrow a (tl-tarrow a r))))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'num-eq
+    (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a (tl-tbool))))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'number->string
+    (tl-tscheme (list a) (tl-tarrow a (tl-tstring)))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'string->number
+    (tl-tscheme (list a) (tl-tarrow (tl-tstring) a))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'expt
+    (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a)))))
+(tl-register-builtin-type 'truncate
+  (tl-tscheme nil (tl-tarrow (tl-tint) (tl-tint))))
+(dolist (n '(quotient remainder modulo))
+  (tl-register-builtin-type n
+    (tl-tscheme nil
+                (tl-tarrow (tl-tint) (tl-tarrow (tl-tint) (tl-tint))))))
+
 ;;; Handle / reference types.
 
 (defconst tl-ir-value-type-names
-  '(Int DoubleFloat Bool Char String List Unit -> Record Union)
+  '(Int Rational Real Complex Number DoubleFloat
+    Bool Char String List Unit -> Record Union)
   "Type constructors whose values are immutable, substitutable values.
 A `Record'/`Union' is value-like here (its fields are extracted, not
 aliased); reference/handle types are the complement.")

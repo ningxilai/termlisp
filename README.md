@@ -153,6 +153,8 @@ grammar the language has:
 | form | meaning |
 |---|---|
 | `42`, `-7`, `0.5`, `1e2` | numbers; a leading `-` is a sign |
+| `1/2`, `-3/6` | exact rationals, normalised on reading (`2/4` reads as `1/2`) |
+| `1+2i`, `-3/4i`, `+i`, `-i` | rectangular complex numbers; a bare `i` stays a symbol because programs use it as a variable |
 | `"text"` | a string, with `\n`, `\t`, `\r`, `\f`, `\v`, `\a`, `\b`, `\e`, `\0`, `\\`, `\"` and `\xHH` escapes |
 | `foo`, `+`, `?N`, `pair?` | a symbol (`+5` is a symbol, not the number five) |
 | `(...)` | a list; `()` is nil, the empty code list |
@@ -862,9 +864,38 @@ to select anything.
 Numeric literals are inferred `Int` regardless of their runtime
 representation, so `sin`/`cos`/`tan`/`exp`/`log`/`sqrt` are typed
 `Int -> Int`, and so are the roundings `floor`/`ceiling`/`round`,
-which answer a whole number in any case. The exact numeric tower
-(`tl-fraction`, `tl-complex`, `tl-bigfloat`, `tl-num-*`) is polymorphic
-underneath.
+which answer a whole number in any case. Rational and complex literals
+are likewise `Int`: the static tower has no subtyping, and what the
+checker needs for `1/2` is that it is a value rather than a call.
+
+The run-time tower is R6RS-shaped. Its domains are exact integers
+(Elisp bignums), exact rationals (`frac` conses), inexact reals
+(Elisp doubles and Calc `float` conses) and complex numbers (`cplx`
+conses); every value is a number, every real is complex, and the
+standard predicates distinguish them by value rather than by
+representation:
+
+```lisp
+(number? 1/2)        ; True
+(rational? 1/2)      ; True
+(integer? 4/2)       ; True
+(exact? 1/2)         ; True
+(inexact? 0.5)       ; True
+(complex? 1)         ; True
+```
+
+`+`, `-`, `*`, `/`, `<`, `<=`, `>`, `>=`, `=`, `zero?`, `even?`,
+`odd?`, `floor`, `ceiling`, `round`, `truncate`, `expt`/`^`, `quo` and
+`mod` all dispatch through the tower. Exact division is exact:
+`(/ 1 3)` is `1/3`, while `(/ 8 2)` keeps its native integer `4`.
+Native integers and doubles stay on the fast path; only an operand on
+the exact tower pays for Calc. The R6RS surface also includes
+`complex?`, `real?`, `rational?`, `integer?`, `exact?`, `inexact?`,
+`exact-integer?`, `nan?`, `infinite?`, `finite?`, `real-part`,
+`imag-part`, `numerator`, `denominator`, `magnitude`, `angle`,
+`make-rectangular`, `make-polar`, `exact`, `inexact`, `exact->inexact`,
+`inexact->exact`, `quotient`, `remainder`, `modulo`, `number->string`
+and `string->number`.
 
 Variadic `list` has no fixed arity to express as a curried arrow, so it is
 expanded to nested `Cons` applications in both the evaluator and the type
@@ -1599,7 +1630,7 @@ termlisp-reader.el      ; S-expression reader
 termlisp-machine.el     ; runtime objects (thunks, closures, functions)
 termlisp-pattern.el     ; pattern parsing and matching
 termlisp-builtins.el    ; primitive functions
-termlisp-numeric.el     ; Fraction/Complex/Bigfloat tower over Calc
+termlisp-numeric.el     ; R6RS-shaped numeric tower over Calc
 termlisp-types.el       ; HM inference over the term graph
 termlisp-kinds.el       ; kind inference
 termlisp-free-vars.el   ; free type variables of a type graph

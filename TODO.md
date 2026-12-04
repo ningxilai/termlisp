@@ -1267,3 +1267,43 @@ syntax and gives the language a user macro system in the Lux shape.
   `when`/`unless`; the old "no separate match form" wording now points
   at `case`.
 - [x] Gates: `make test` green (825), `make compile` 0 warnings.
+
+## Round: R6RS-style numeric tower
+
+- [x] **Predicates and accessors** — `number?`, `complex?`, `real?`,
+  `rational?`, `integer?`, `exact?`, `inexact?`, `exact-integer?`,
+  `nan?`, `infinite?`, `finite?`, `real-part`, `imag-part`,
+  `numerator`, `denominator`, `magnitude`, `angle`, `exact`, `inexact`,
+  `exact->inexact` and `inexact->exact` now answer over integers,
+  `frac`, `cplx`, native doubles and Calc bigfloats.  Predicates decide
+  by value: `(integer? 4/2)` is true, `(exact? 1.0)` is false, and
+  `nan?`/`infinite?` look through a complex's parts.
+- [x] **Arithmetic dispatches on the tower** — `+`, `-`, `*`, `/`, `<`,
+  `<=`, `>`, `>=`, `zero?`, `even?`, `odd?`, `floor`, `ceiling`,
+  `round`, `truncate`, `expt`/`^`, `quo` and `mod` keep their native
+  fast paths and widen to the exact tower when an operand needs it.
+  Exact division is exact: `(/ 1 3)` is `1/3`; `(/ 8 2)` is still `4`.
+  `=` is numeric equality when both sides are numbers and structural
+  equality otherwise, so `1`, `1.0` and `2/2` compare equal without
+  disturbing lists or constructors.
+- [x] **Constructors and strings** — `make-rational`,
+  `make-rectangular`, `make-polar`, `number->string` (with an optional
+  radix) and `string->number` (integers, rationals, decimals and
+  rectangular complexes, answering `False` on failure), plus the R6RS
+  integer-division aliases `quotient`, `remainder` and `modulo`.
+- [x] **Reader literals** — `1/2` reads as a normalised exact rational
+  and `1+2i`, `-3/4i`, `+i`, `-i` as rectangular complexes.  A bare `i`
+  stays the identifier `i` because existing programs use it as a loop
+  variable, and `+5` stays a symbol under the reader's leading-sign
+  rule.  Tower literals are self-evaluating in both the evaluator and
+  the type checker, so `(frac 1 2)` is never mistaken for a call.
+- [x] **Printing** — fractions print in R6RS `n/d` form and complexes in
+  `a+bi` form, with `+i`/`-i` for unit imaginary parts and the real
+  value alone when the imaginary part is zero.
+- [x] **Static surface** — `Rational`, `Real`, `Complex` and `Number`
+  join the Aldor type names, and builtin schemes cover the new verbs;
+  as with native numeric literals, the tower's value-level hierarchy is
+  not claimed as subtyping by HM.
+- [x] **README** — the literal table gains rationals and complexes, and
+  a section documents the R6RS predicates, arithmetic and conversions.
+- [x] Gates: `make test` green (868), `make compile` 0 warnings.

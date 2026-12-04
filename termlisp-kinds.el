@@ -48,7 +48,8 @@
   "The kind of proper types.")
 
 (defconst tl-builtin-kinds
-  '((Int . 0) (DoubleFloat . 0) (MachineInteger . 0) (SingleInteger . 0)
+  '((Int . 0) (Rational . 0) (Real . 0) (Complex . 0) (Number . 0)
+    (DoubleFloat . 0) (MachineInteger . 0) (SingleInteger . 0)
     (AldorInteger . 0) (Bool . 0) (Boolean . 0) (Character . 0)
     (String . 0) (Unit . 0)
     (-> . 2) (List . 1) (Array . 1) (PrimitiveArray . 1) (Vector . 1)

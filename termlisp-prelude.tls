@@ -101,7 +101,11 @@
 ;; or and the null test are ordinary definitions; division (`/') and the
 ;; transcendental functions (`sin', `cos', `tan', `exp', `log', `sqrt')
 ;; are primitives.
-(define (= a b) (eq a b))
+;; `=' is numeric equality when both sides are numbers and structural
+;; equality otherwise; `num-eq' is the primitive that makes that choice,
+;; so the tower's 1, 1.0 and 1/1 all compare equal while lists and
+;; constructors keep `eq''s structural meaning.
+(define (= a b) (num-eq a b))
 (define (xor (True) (False)) (True))
 (define (xor (False) (True)) (True))
 (define (xor a b) (False))

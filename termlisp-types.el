@@ -1105,6 +1105,13 @@ statement and data forms the Aldor lowering emits.")
   "Infer the type of EXPR in ENV.  Return `(type . bindings)'."
   (cond
    ((numberp expr) (cons (tl-tint) nil))
+   ;; A reader-written rational or complex is a cons but not an
+   ;; application.  The tower has no static subtyping, so, like the
+   ;; native number literals above, it is typed `Int'; what the type
+   ;; checker needs is that the literal is a value, not a call.
+   ((and (consp expr) (fboundp 'tl-number-literal-p)
+         (tl-number-literal-p expr))
+    (cons (tl-tint) nil))
    ((stringp expr) (cons (tl-tstring) nil))
    ((symbolp expr) (tl-infer-symbol env expr))
    ((and (consp expr) (eq (car expr) 'lambda))

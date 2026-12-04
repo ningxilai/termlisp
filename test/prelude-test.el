@@ -223,6 +223,94 @@
                 "(tl-num-less? (tl-complex 1 2) 1)" "Complex numbers have no order"
                 '(:type-check t))
 
+;;; The R6RS-style number tower
+
+;; Exact rationals and rectangular complex numbers are reader literals,
+;; values of the same tower the Calc primitives already carried.  The
+;; `:type-check t' cases also pin that a tower literal is a value and
+;; not an application of a constructor named `frac' or `cplx'.
+(tl-test-eval tl-tower-rational-literal "1/2" "1/2" '(:type-check t))
+(tl-test-eval tl-tower-rational-literal-normalises "2/4" "1/2" '(:type-check t))
+(tl-test-eval tl-tower-rational-literal-sign "-3/6" "-1/2" '(:type-check t))
+(tl-test-eval tl-tower-rational-addition "(+ 1/2 1/3)" "5/6" '(:type-check t))
+(tl-test-eval tl-tower-exact-division "(/ 1 3)" "1/3" '(:type-check t))
+(tl-test-eval tl-tower-complex-literal "1+2i" "1+2i" '(:type-check t))
+(tl-test-eval tl-tower-complex-unit-imaginary "1+i" "1+i" '(:type-check t))
+(tl-test-eval tl-tower-complex-negative-unit "1-i" "1-i" '(:type-check t))
+(tl-test-eval tl-tower-complex-parts "(and (= (real-part 1+i) 1)
+                                            (= (imag-part 1+i) 1))"
+              "True" '(:type-check t))
+(tl-test-eval tl-tower-imaginary-unit "(* +i +i)" "-1" '(:type-check t))
+(tl-test-eval tl-tower-not-a-bare-i
+              "(let ((i 41)) (+ i 1))" "42" '(:type-check t))
+;; `and' is a two-argument prelude function, so these conjuncts nest.
+(tl-test-eval tl-tower-number-predicates
+              "(and (number? 1/2)
+                    (and (complex? 1/2)
+                         (and (real? 1/2)
+                              (and (rational? 1/2)
+                                   (and (not (integer? 1/2))
+                                        (and (integer? 4/2)
+                                             (and (exact? 1/2)
+                                                  (not (inexact? 1/2)))))))))"
+              "True" '(:type-check t))
+(tl-test-eval tl-tower-exactness-predicates
+              "(and (exact? 1+2i)
+                    (and (not (exact? 1.0)) (inexact? 1.0)))"
+              "True" '(:type-check t))
+;; A predicate is false of a non-number, not an error.
+(tl-test-eval tl-tower-predicates-answer-false
+              "(and (not (number? True))
+                    (and (not (real? \"x\"))
+                         (and (not (integer? Nil))
+                              (and (not (exact? True))
+                                   (and (not (nan? True))
+                                        (not (finite? \"x\")))))))"
+              "True" '(:type-check t))
+(tl-test-eval tl-tower-numerator "(numerator 6/4)" "3" '(:type-check t))
+(tl-test-eval tl-tower-denominator "(denominator 6/4)" "2" '(:type-check t))
+(tl-test-eval tl-tower-real-part "(real-part 1+2i)" "1" '(:type-check t))
+(tl-test-eval tl-tower-imag-part "(imag-part 1+2i)" "2" '(:type-check t))
+(tl-test-eval tl-tower-magnitude "(magnitude 3+4i)" "5" '(:type-check t))
+(tl-test-eval tl-tower-make-rectangular "(make-rectangular 1 2)" "1+2i"
+              '(:type-check t))
+(tl-test-eval tl-tower-make-polar "(make-polar 2 0)" "2.0" '(:type-check t))
+(tl-test-eval tl-tower-exact-conversion "(exact 0.5)" "1/2" '(:type-check t))
+(tl-test-eval tl-tower-inexact-conversion "(inexact 1/2)" "0.5" '(:type-check t))
+(tl-test-eval tl-tower-numeric-equality
+              "(and (= 1 1.0) (and (= 1/2 0.5) (= 1+2i 1+2i)))"
+              "True" '(:type-check t))
+(tl-test-eval tl-tower-order
+              "(and (< 1/2 2/3) (and (<= 1/2 1/2) (not (< 2/3 1/2))))"
+              "True" '(:type-check t))
+(tl-test-eval tl-tower-number-to-string "(number->string 1/3)" "1/3"
+              '(:type-check t))
+;; The optional radix cannot ride on a fixed-arity HM scheme; it is a
+;; runtime extension, pinned without the static check.
+(tl-test-eval tl-tower-number-to-string-radix "(number->string 255 16)" "ff")
+(tl-test-eval tl-tower-string-to-number "(string->number \"1/3\")" "1/3"
+              '(:type-check t))
+(tl-test-eval tl-tower-string-to-complex "(string->number \"1+2i\")" "1+2i"
+              '(:type-check t))
+(tl-test-eval tl-tower-string-to-unit-complex "(string->number \"1+i\")" "1+i"
+              '(:type-check t))
+(tl-test-eval tl-tower-string-to-number-failure "(string->number \"oops\")"
+              "False" '(:type-check t))
+(tl-test-eval tl-tower-quotient "(quotient -7 2)" "-3" '(:type-check t))
+(tl-test-eval tl-tower-remainder "(remainder -7 2)" "-1" '(:type-check t))
+(tl-test-eval tl-tower-modulo "(modulo -7 2)" "1" '(:type-check t))
+(tl-test-eval tl-tower-expt-negative "(expt 2 -3)" "1/8" '(:type-check t))
+(tl-test-eval tl-tower-caret-negative "(^ 2 -3)" "1/8" '(:type-check t))
+(tl-test-eval tl-tower-floor-fraction "(floor 7/2)" "3" '(:type-check t))
+(tl-test-eval tl-tower-ceiling-fraction "(ceiling 7/2)" "4" '(:type-check t))
+(tl-test-eval tl-tower-round-fraction "(round 5/2)" "3" '(:type-check t))
+(tl-test-eval tl-tower-quo-fraction "(quo 7/2 1)" "3" '(:type-check t))
+(tl-test-eval tl-tower-mod-fraction "(mod -7/2 2)" "1/2" '(:type-check t))
+(tl-test-reject tl-tower-division-by-zero "(/ 1 0)" "Division by zero"
+                '(:type-check t))
+(tl-test-reject tl-tower-quotient-by-zero "(quotient 1 0)" "Division by zero"
+                '(:type-check t))
+
 ;;; The aldor--.hs skeleton: six mutually recursive trees
 
 ;; `~/aldor--.hs' is the Haskell sketch of an Aldor interpreter's AST:
