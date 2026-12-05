@@ -3,8 +3,8 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; The `~/treematch' port, in the shape TREEMATCH-PORT.md §7 chose for it:
-;; not a port but its *type shapes*, used to stress the checker.
+;; The `~/treematch' workload: not a port but its *type shapes*, used to
+;; stress the checker.
 ;;
 ;; `~/treematch' is a ~1,276-line OCaml code generator: `.tm' AST
 ;; declarations become mutually recursive variant types, and `map' rules
@@ -27,13 +27,12 @@
 ;;
 ;; The declarations below are `testsuite/treematch/001-basic_ast.tm'
 ;; translated to s-expressions.  Its twelve groups reference each other
-;; in both directions, which is the property §6 risked as T1 and which
-;; the checker handles in either declaration order.
+;; in both directions, which the checker handles in either declaration
+;; order.
 ;;
 ;; Timings are asserted only against a bound wide enough to be
 ;; uninteresting: the point is to notice an algorithm that stopped being
-;; linear, not to police a machine's speed.  The measurements this file
-;; was calibrated against are recorded in TREEMATCH-PORT.md.
+;; linear, not to police a machine's speed.
 
 ;;; Code:
 

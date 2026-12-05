@@ -62,10 +62,10 @@ of elisp, and where does elisp stop being able to carry it?
 
 ### One term representation
 
-The whole design rests on a single decision, recorded in
-`DECISION-unified-term-graph.md`: **everything that is a term is a
-`tl-node`, and there is no second representation anywhere.** Terms, types
-and kinds all live in one graph.
+The whole design rests on a single decision, recorded in `TODO.md` under
+the heading `Decision: unified term graph`: **everything that is a term is
+a `tl-node`, and there is no second representation anywhere.** Terms,
+types and kinds all live in one graph.
 
 That decision is forced before it is chosen. A type must be allowed to
 contain terms — `Vec a n` indexes by a term `n`, `(n : Nat) -> Vec a n -> a`
@@ -709,8 +709,9 @@ explicitly and work in either mode. `Ziplist` wraps a list as the
 applicative that zips — `ap` pairs element by element and truncates at
 the shortest side, and `pure` delivers one element, since eager lists
 carry no `repeat` to stand for the lawful identity — and it carries
-`Functor`, `Applicative` and `Foldable` instances, as cats gives it,
-plus a `Traversable` walk cats does not ship.
+`Functor`, `Applicative`, `Foldable` and `Traversable` instances.  This
+tower is the prelude's own termlisp implementation, not a binding to a
+host monad library.
 
 Types are propositions and programs are proofs, so the prelude carries the
 constructive connectives:
@@ -1707,7 +1708,9 @@ follow a citation, check out `dev`, or browse
 
 Termlisp has no external packages: `termlisp.el`'s `Package-Requires`
 names only Emacs itself (27.1). The exact numeric tower rides on Emacs
-Calc, which ships with Emacs. With elpaca:
+Calc, which ships with Emacs, and the monads and category classes are
+implemented in `termlisp-prelude.tls`; there is no `cats` dependency. With
+elpaca:
 
 ```elisp
 (elpaca (termlisp :host github :repo "ningxilai/termlisp" :files (:defaults "*.tls")))
@@ -1722,7 +1725,7 @@ make compile   ; byte-compile
 make clean     ; remove .elc files
 ```
 
-The ERT suite lives on `dev` (`make test` there runs it; 562 tests).
+The ERT suite lives on `dev` (`make test` there runs it; 933 tests).
 
 ## Scope
 

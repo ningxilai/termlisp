@@ -431,14 +431,13 @@
 (define (asks f) (reader-fmap f (reader-ask)))
 (define (local f m) (lambda (r) (m (f r))))
 
-;; Ziplist: the applicative that zips.  `cats' wraps a list in
-;; `cats-data-ziplist', `pure' delivers a one-element ziplist, and
-;; `ap' pairs the two sides element by element, truncating at the
-;; shortest -- eager lists carry no `repeat' to stand for the lawful
-;; identity, so the identity law holds on one-element ziplists and
-;; nowhere else.  `cats' gives the type Functor, Applicative and
-;; Foldable instances; this does the same, over the wrapped list, and
-;; adds the Traversable pair cats does not ship.
+;; Ziplist: the applicative that zips.  A ziplist wraps a list;
+;; `pure' delivers a one-element ziplist, and `ap' pairs the two sides
+;; element by element, truncating at the shortest -- eager lists carry
+;; no `repeat' to stand for the lawful identity, so the identity law
+;; holds on one-element ziplists and nowhere else.  It carries Functor,
+;; Applicative, Foldable and Traversable instances over the wrapped
+;; list, all implemented here rather than borrowed from a host library.
 (datatype Ziplist (Ziplist (List a)))
 (define (ziplist-pure v) (Ziplist (Cons v Nil)))
 (define (ziplist-fmap f (Ziplist xs)) (Ziplist (list-fmap f xs)))
@@ -462,7 +461,7 @@
 (define (ziplist-lift-a2 f mf mx)
   (ziplist-ap (ziplist-fmap (lambda (x) (lambda (y) (f x y))) mf) mx))
 (define (ziplist-foldr f z (Ziplist xs)) (list-foldr f z xs))
-;; The Traversable pair, past what cats ships.  The walk mirrors
+;; The Traversable pair.  The walk mirrors
 ;; `list-traverse'/`list-mapm' one level down, `ziplist-ap' style:
 ;; the entry point opens the ziplist and the `-list' workers rebuild
 ;; the wrapped list under the effect, reaching for `ziplist-cons'
