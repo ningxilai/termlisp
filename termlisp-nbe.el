@@ -11,10 +11,10 @@
 ;; is reduced in place on the term graph: a beta redex or a function
 ;; application whose clause matches is replaced by its reduct, and the
 ;; result is reduced again.  Nothing is reified into a separate value
-;; language, which is the point -- the decision page for this stage chose
-;; the node representation precisely so that the reducer and the
-;; unifier work on one structure instead of two (see
-;; `DECISION-unified-term-graph.md').  `tl-gnode-subst''s sharing is what
+;; language, which is the point -- the unified-term-graph decision in
+;; `TODO.md` chose the node representation precisely so that the reducer
+;; and the unifier work on one structure instead of two (see
+;; `Decision: unified term graph`).  `tl-gnode-subst''s sharing is what
 ;; keeps substitution from rebuilding what it does not have to.
 ;;
 ;; The engine underneath is `termlisp-graph''s: a function's clauses become

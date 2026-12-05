@@ -9,7 +9,8 @@
 ;;   (lit EXPR)        compare with value of EXPR
 ;;   (dot EXPR)        compare with value of EXPR, and say what it means
 ;;   (con . (NAME . SUBPATTERNS))
-;;   (rest . NAME)     bind remaining sequence elements
+;;   (rest . NAME)     bind remaining sequence elements as they stand
+;;   (list-rest . NAME) bind remaining values as a termlisp List
 ;;   (lam . NAME)      bind a function value
 ;;   (guard SUBPAT EXPR)
 ;;   (or PAT...)
@@ -52,6 +53,77 @@
 (cl-defstruct (tl-match-ctx (:constructor tl-make-match-ctx))
   force lit-eval guard-eval lambda-value)
 
+(defun tl-params-normalize (params)
+  "Return PARAMS with a rest parameter written in one canonical way.
+A lambda or `define' parameter list may end in a dotted tail,
+`(a b . rest)', or in the explicit `(a b (:rest rest))'.  Both mean the
+same thing and both become `(a b (:rest rest))'.  A bare symbol, as in
+`(lambda args ...)', is the extreme case of the dotted form: it collects
+every argument.  A list with no rest marker is returned unchanged, so
+this is idempotent."
+  (cond
+   ((and (symbolp params) params)
+    ;; A bare symbol parameter list, `(lambda args ...)', collects every
+    ;; argument.  `_' is the same shape and simply ignores them.  The
+    ;; empty list is the ordinary nullary parameter list, so it must not
+    ;; take this branch even though nil is a symbol.
+    (list (list :rest params)))
+   ((not (listp params))
+    (signal 'termlisp-error
+            (list (format "Malformed parameter list: %S" params))))
+   (t
+    (let ((fixed nil) (rest nil) (ps params) (done nil))
+      (while (and (consp ps) (not done))
+        (let* ((p (car ps))
+               (tail (cdr ps)))
+          (cond
+           ((eq p '.)
+            ;; The source reader keeps `.` as an ordinary symbol in a
+            ;; proper list, so the dotted tail arrives as `(. NAME)'.
+            (unless (and (consp tail) (null (cdr tail))
+                         (symbolp (car tail)))
+              (signal 'termlisp-error
+                      (list (format "Malformed dotted parameter list: %S"
+                                    params))))
+            (setq rest (car tail)
+                  done t))
+           ((and (consp p) (eq (car p) :rest))
+            (unless (and (= (length p) 2) (symbolp (cadr p)))
+              (signal 'termlisp-error
+                      (list (format "Malformed rest parameter: %S" p))))
+            (when (consp tail)
+              (signal 'termlisp-error
+                      (list "A rest parameter must be last")))
+            (setq rest (cadr p)
+                  done t))
+           (t
+            (push p fixed)
+            (cond
+             ((null tail) (setq done t))
+             ((consp tail) (setq ps tail))
+             ;; Generated code may hand over a real dotted pair rather
+             ;; than the reader's flattened spelling.
+             ((symbolp tail)
+              (setq rest tail
+                    done t))
+             (t
+              (signal 'termlisp-error
+                      (list (format "Malformed parameter list: %S"
+                                    params)))))))))
+      (append (nreverse fixed)
+              (and rest (list (list :rest rest))))))))
+
+(defun tl-params-split (params)
+  "Return `(FIXED . REST)' for PARAMS.
+FIXED is the list of ordinary parameters and REST the name collected
+from a canonical `(:rest NAME)', or nil.  PARAMS is normalised first,
+so a dotted tail and the explicit marker are the same thing here."
+  (let* ((params (tl-params-normalize params))
+         (last-param (car (last params))))
+    (if (and (consp last-param) (eq (car last-param) :rest))
+        (cons (butlast params) (cadr last-param))
+      (cons params nil))))
+
 (defun tl-pattern-parse (pat &optional constructor-p)
   "Parse surface pattern PAT into a compiled pattern.
 When CONSTRUCTOR-P is non-nil, a bare symbol satisfying it is parsed as a
@@ -63,10 +135,16 @@ nullary constructor pattern instead of a variable."
         (list 'con pat)
       (cons 'var pat)))
    ((and (consp pat) (eq (car pat) :literal)) (list 'lit (cadr pat)))
+   ((and (consp pat) (eq (car pat) :code)) (list 'code (cadr pat)))
    ;; Before the generic cons branch below, which would take `:dot' for a
    ;; constructor called `:dot' and parse its argument as a subpattern.
    ((and (consp pat) (eq (car pat) :dot)) (list 'dot (cadr pat)))
    ((and (consp pat) (eq (car pat) :list)) (cons 'rest (cadr pat)))
+   ;; `:rest' is the runtime spelling: the remaining arguments are a
+   ;; termlisp `List', not the list of syntax `:list' collects for a
+   ;; macro.  Keeping the tags apart is what lets both live in one
+   ;; matcher.
+   ((and (consp pat) (eq (car pat) :rest)) (cons 'list-rest (cadr pat)))
    ((and (consp pat) (eq (car pat) :lambda)) (cons 'lam (cadr pat)))
    ((and (consp pat) (eq (car pat) 'guard))
     (list 'guard (tl-pattern-parse (nth 1 pat) constructor-p) (nth 2 pat)))
@@ -97,6 +175,13 @@ Return `(ok . bindings)'.  CTX provides force/lit-eval/guard-eval/lambda-value."
        (if (tl-value-equal expected value (tl-match-ctx-force ctx))
            (cons t bindings)
          nil)))
+    ;; A piece of syntax, compared as data.  Macro parameters use this
+    ;; for a quoted literal such as `'True': the pattern names the datum
+    ;; the caller must have written, not an expression to evaluate.
+    ('code
+     (if (equal (funcall (tl-match-ctx-force ctx) value) (cadr pat))
+         (cons t bindings)
+       nil))
     ;; The same check as a literal, reached by a different road and
     ;; meaning a different thing.  The expression is evaluated in the
     ;; definition's scope, with no clause bindings in force -- a dot
@@ -151,12 +236,22 @@ Return `(ok . bindings)'.  CTX provides force/lit-eval/guard-eval/lambda-value."
   (let ((ok t) (pats pats) (values values) (bindings bindings))
     (while (and pats ok)
       (let ((pat (car pats)))
-        (if (eq (car pat) 'rest)
+        (if (memq (car pat) '(rest list-rest))
             (if (cdr pats)
                 (signal 'termlisp-error
-                        (list (format "`:list' pattern must be last: %S" pats)))
+                        (list (format "A rest pattern must be last: %S" pats)))
               (progn
-                (setq bindings (cons (cons (cdr pat) values) bindings))
+                (setq bindings
+                      (cons (cons (cdr pat)
+                                  (if (eq (car pat) 'list-rest)
+                                      ;; The runtime rest parameter is an
+                                      ;; ordinary termlisp list value.
+                                      (let ((r 'Nil))
+                                        (dolist (v (reverse values) r)
+                                          (setq r (list 'Cons v r)))
+                                        r)
+                                    values))
+                            bindings))
                 (setq pats nil values nil)))
           (if (null values)
               (setq ok nil)

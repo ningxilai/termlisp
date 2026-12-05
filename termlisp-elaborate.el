@@ -33,6 +33,11 @@
 
 (declare-function tl-desugar-do "termlisp-eval" (form))
 (declare-function tl-desugar-let "termlisp-eval" (form))
+(declare-function tl-monad-let-p "termlisp-eval" (form))
+(declare-function tl-desugar-monad-let "termlisp-eval" (form))
+(declare-function tl-desugar-monad-deferred "termlisp-eval" (form))
+(declare-function tl-desugar-monad-and "termlisp-eval" (form))
+(declare-function tl-desugar-monad-when "termlisp-eval" (form))
 (declare-function tl-rewrite-desugar "termlisp-eval" (env form))
 
 (defun tl-instance-dict-term (env inst sub)
@@ -103,6 +108,17 @@ BINDINGS is the substitution from the inference pass; GIVEN maps the
 enclosing define's constraints to their dictionary parameters."
   (cond
    ((atom form) form)
+   ;; A case expression: the patterns are not expressions, so only the
+   ;; scrutinee and the bodies are walked for dictionary insertion.
+   ((and (consp form) (eq (car form) 'case))
+    (let ((parsed (tl-case-clauses form)))
+      (cons 'case
+            (cons (tl-elaborate-tree env bindings (car parsed) given)
+                  (mapcar (lambda (clause)
+                            (list (car clause)
+                                  (tl-elaborate-tree env bindings
+                                                     (cadr clause) given)))
+                          (cdr parsed))))))
    ;; A local binding form: abstract constrained bindings over dictionaries.
    ((and (consp form) (eq (car form) 'Let))
     (tl-elaborate-let env (nth 1 form) (cddr form) given))
@@ -151,6 +167,8 @@ constraints.  Return the transformed define."
                 (list (tl-elaborate-tree env tl-elab-bindings
                                          (caddr form) given))))))
 
+(declare-function tl-case-clauses "termlisp-eval" (form))
+
 (defun tl-desugar-do-tree (form)
   "Return FORM with every `do' subterm replaced by its desugaring.
 Rewritten before inference so that the elaborator walks the same shape
@@ -166,8 +184,26 @@ program polymorphic under `:type-check' and monomorphic under
 with the program."
   (cond
    ((atom form) form)
+   ((and (consp form) (eq (car form) 'case))
+    ;; A pattern is not an expression: only the scrutinee and the clause
+    ;; bodies get their `do's desugared.
+    (let ((parsed (tl-case-clauses form)))
+      (cons 'case
+            (cons (tl-desugar-do-tree (car parsed))
+                  (mapcar (lambda (clause)
+                            (list (car clause)
+                                  (tl-desugar-do-tree (cadr clause))))
+                          (cdr parsed))))))
    ((and (consp form) (eq (car form) 'do))
     (tl-desugar-do-tree (tl-desugar-do form)))
+   ((and (consp form) (eq (car form) 'monad-deferred))
+    (tl-desugar-do-tree (tl-desugar-monad-deferred form)))
+   ((and (consp form) (eq (car form) 'monad-and))
+    (tl-desugar-do-tree (tl-desugar-monad-and form)))
+   ((and (consp form) (eq (car form) 'monad-when))
+    (tl-desugar-do-tree (tl-desugar-monad-when form)))
+   ((tl-monad-let-p form)
+    (tl-desugar-do-tree (tl-desugar-monad-let form)))
    (t (cons (tl-desugar-do-tree (car form))
             (tl-desugar-do-tree (cdr form))))))
 
@@ -186,6 +222,7 @@ with the program."
      ((and (consp form) (eq (car form) ':)) (tl-register-signature env form) form)
      ((and (consp form) (eq (car form) 'class)) (tl-register-class env form) form)
      ((and (consp form) (eq (car form) 'instance)) (tl-register-instance env form) form)
+     ((and (consp form) (eq (car form) 'macro)) form)
      ((and (consp form) (eq (car form) 'define))
       (let ((target (cadr form)))
         (if (and (consp target) (gethash (car target) (tl-env-method-env env)))

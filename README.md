@@ -13,7 +13,8 @@
     - [Literals and the reader](#literals-and-the-reader)
     - [Top-level forms](#top-level-forms)
     - [Expressions](#expressions)
-    - [One caveat about .tls files](#one-caveat-about-tls-files)
+    - [Loading a .tls file](#loading-a-tls-file)
+    - [Macros](#macros)
     - [Patterns](#patterns)
     - [Types](#types)
     - [Kinds](#kinds)
@@ -61,10 +62,10 @@ of elisp, and where does elisp stop being able to carry it?
 
 ### One term representation
 
-The whole design rests on a single decision, recorded in
-`DECISION-unified-term-graph.md`: **everything that is a term is a
-`tl-node`, and there is no second representation anywhere.** Terms, types
-and kinds all live in one graph.
+The whole design rests on a single decision, recorded in `TODO.md` under
+the heading `Decision: unified term graph`: **everything that is a term is
+a `tl-node`, and there is no second representation anywhere.** Terms,
+types and kinds all live in one graph.
 
 That decision is forced before it is chosen. A type must be allowed to
 contain terms — `Vec a n` indexes by a term `n`, `(n : Nat) -> Vec a n -> a`
@@ -145,28 +146,42 @@ The boundary the project is probing, concretely:
 
 ### Literals and the reader
 
-Top-level forms are ordinary S-expressions read with the **Emacs Lisp
-reader**, so elisp literal syntax carries over: integers, floats, strings,
-character literals such as `?a` and `?\n`, and symbols. Comments run from
-`;` to end of line.
+Top-level forms are S-expressions read with the **term-lisp reader**, not
+the Emacs Lisp reader (`termlisp-reader.el`). It knows exactly the
+grammar the language has:
 
-The reader accepts the elisp reader grammar — vectors, records, quoted
-forms, radix prefixes — with one thing switched off. Binding
-`read-circle` to nil rejects **every** `#1=` label, not just circular
-ones: a finite `#1=(a b)` fails exactly as a self-referential one would.
-Read-time evaluation is not a switch at all: the Emacs Lisp reader has
-never had it, so `#.` has always been invalid read syntax and there was
-never a `read-eval` variable to turn off. That is deliberate: this reader
-is for **trusted** term-lisp source, not arbitrary untrusted input.
+| form | meaning |
+|---|---|
+| `42`, `-7`, `0.5`, `1e2` | numbers; a leading `-` is a sign |
+| `1/2`, `-3/6` | exact rationals, normalised on reading (`2/4` reads as `1/2`) |
+| `1+2i`, `-3/4i`, `+i`, `-i` | rectangular complex numbers; a bare `i` stays a symbol because programs use it as a variable |
+| `"text"` | a string, with `\n`, `\t`, `\r`, `\f`, `\v`, `\a`, `\b`, `\e`, `\0`, `\\`, `\"` and `\xHH` escapes |
+| `foo`, `+`, `?N`, `pair?` | a symbol (`+5` is a symbol, not the number five) |
+| `(...)` | a list; `()` is nil, the empty code list |
+| `'F`, `` `F ``, `,F`, `,@F` | quote, quasiquote, unquote and unquote-splicing |
 
-One consequence is worth stating plainly: `?0` is a character literal, not
-a symbol. You cannot write a type variable called `?N`, and the test suite
-renames such variables for exactly that reason.
+Comments run from `;` to end of line. Whitespace is any C0 control or
+NBSP. Anything else is a parse error: in particular there are **no**
+vectors or square brackets, records (`#s(...)`), character literals
+(`?a` is the symbol `?a`), uninterned symbols (`#:foo`), `#'` function
+quotes, label syntax (`#1=`) or read-time evaluation (`#.`). The reader
+has no `#` dispatch at all, so there is no switch to disable and nothing
+to bound: the grammar is the whole of what reading does, and reading is
+therefore safe for untrusted source.
+
+Two consequences are worth stating plainly. There is no dotted-pair
+syntax in source — code lists are built with `cons`/`code-cons` by a
+macro, not written with a dot — and `?N` can now name a type variable
+instead of being an Emacs character literal.
+
+The reader's output is also the language's code representation (see
+[Macros](#macros)): numbers, strings, symbols and conses are what a
+quotation returns and what the expander consumes.
 
 ### Top-level forms
 
 The evaluator dispatches top-level forms in `tl-eval-top`
-(`termlisp-eval.el:620`):
+(`termlisp-eval.el:1000`):
 
 | form | meaning |
 |---|---|
@@ -179,6 +194,7 @@ The evaluator dispatches top-level forms in `tl-eval-top`
 | `(: name TYPE)` | declare a signature for `name` |
 | `(do ...)` | desugar to `bind`/`return` before anything else runs |
 | `(class ...)` / `(instance ...)` | declare a type class and an instance |
+| `(macro ...)` | declare a macro; consumed by expansion, so it produces no value |
 | anything else | evaluated as an expression |
 
 Three details that the table alone will not tell you.
@@ -198,7 +214,7 @@ neither, `:` evaluates to `nil` and nothing is checked.
 `tl-elaborate-form` (`termlisp-elaborate.el:187-188`) does handle them,
 and so are constrained `define`s — `:elaborate` is what turns a method
 call site into a dictionary lookup. But `tl-typecheck-form`
-(`termlisp-types.el:2174-2175`) handles them too, so `:type-check` alone
+(`termlisp-types.el:2346-2347`) handles them too, so `:type-check` alone
 will parse and register them. With *neither* flag set they do not fail;
 they fall through to the expression branch and come back as an inert
 list, silently.
@@ -210,8 +226,8 @@ the options (see [Holes](#holes)).
 Finally, **one input is one unit.** A `define` may mention a name
 declared by a *later* form in the same string, file or REPL submission —
 `termlisp-eval` collects the forward names first
-(`termlisp-eval.el:678`), and so does the checker
-(`termlisp-types.el:1209`). Order within a file therefore does not have
+(`termlisp-eval.el:1051`), and so does the checker
+(`termlisp-types.el:2355`). Order within a file therefore does not have
 to be topological, and a signature may follow the definition it
 describes. When the unit ends, every use made of a forward name is
 linked to the definition it waited for: each use sees the scheme's real
@@ -221,7 +237,9 @@ definition is a type error naming it. A name no form declares remains
 an error at the point it is mentioned.
 
 A definition is *a list of patterns plus a body*, not a lambda applied to
-patterns. There is no separate `match` form:
+patterns. A `define` is not a lambda applied to patterns; `case` is the
+expression-level matcher and is described under
+[Expressions](#expressions):
 
 ```lisp
 (datatype Bool (True) (False))
@@ -250,17 +268,61 @@ keeps straight. Ordinary datatypes are untouched by any of this:
 
 ### Expressions
 
-Application is the ordinary `(f a b)`. Beyond it there are six forms,
-all handled by `tl-run` (`termlisp-eval.el:301`):
+Application is the ordinary `(f a b)`. Beyond it there are eight forms,
+all handled by `tl-run` (`termlisp-eval.el:561`):
 
 | form | meaning |
 |---|---|
-| `(lambda (x y) BODY)` | a function |
-| `(let ((x V) (y V)) BODY)` | **parallel** bindings, then `BODY` |
-| `(do (x <- EXPR) ... (return EXPR))` | monadic sequencing |
+| `(lambda (PAT ...) BODY)` | a function; each parameter is a pattern |
+| `(let ((PATTERN V) ...) BODY)` | **parallel** bindings, then `BODY` |
+| `(let MONAD ((PATTERN E) ...) BODY)` | **sequential** monadic bindings, then a monadic `BODY` |
+| `(do (x <- EXPR) ... EXPR)` | monadic sequencing; a final `(return EXPR)` is optional |
+| `(case EXPR [of] (PATTERN BODY) ...)` | pattern match on a value; `(PATTERN => BODY)` is the Idris2 clause spelling |
 | `(list a b c)` | sugar for `(Cons a (Cons b (Cons c Nil)))` |
 | `(reduce TERM)` | unfold `TERM` under the environment's rewrite rules — the term is read as a term, not evaluated |
 | `(if COND A B)` | not a form — `if` is an ordinary multi-clause function |
+
+A `lambda` reads its parameters exactly as a `define` reads its clause
+parameters, so a parameter can destructure its argument:
+
+```lisp
+((lambda ((Just x)) (+ x 1)) (Just 2))        ; 3
+((lambda ((Pair x y)) (Pair y x)) (Pair 1 2)) ; (Pair 2 1)
+((lambda (Nothing) 0) Nothing)                ; 0
+```
+
+A parameter pattern that does not match its argument is a runtime
+`No matching clause` error, just as a non-matching `define` clause is.
+
+A parameter list may also end in a dotted tail, Scheme's rest parameter:
+
+```lisp
+(define (collect a . rest) (Cons a rest))
+(collect 1 2 3)              ; (Cons 1 (Cons 2 (Cons 3 Nil)))
+((lambda xs xs) 1 2)         ; (Cons 1 (Cons 2 Nil))
+```
+
+The tail is an ordinary homogeneous `List`, not the raw syntax list a
+macro's `(:list NAME)` receives, so `foldl`, `length` and the rest of the
+list library apply to it. `(a b (:rest rest))` is the explicit spelling
+and means the same as `(a b . rest)`. The function's type is
+`a -> b -> (Rest r) -> c`; a signature may write that directly, and the
+body sees `rest : List r`. Supplying exactly the fixed arguments is a
+call with an empty tail, not a partial application; supplying fewer is
+still partial.
+
+An ordinary `let` reads its binding names the same way, so a binding can
+destructure the value on its right:
+
+```lisp
+(let (((Pair x y) (Pair 1 2))) (Pair y x))   ; (Pair 2 1)
+(let (((Just n) (Just 41))) (+ n 1))         ; 42
+(let ((_ (Pair 1 2))) 0)                     ; 0
+```
+
+A plain name still keeps let-polymorphism under the value restriction; a
+compound pattern binds its variables monomorphically, exactly as the
+lambda parameters the evaluator lowers it to would.
 
 **`let` bindings do not see each other.** They are all evaluated outside
 the new scope, so the second binding cannot use the first:
@@ -273,62 +335,272 @@ the new scope, so the second binding cannot use the first:
 Write a `let` per step if you need sequencing, or use `do`. `BODY` may
 contain several expressions; the last one is the value.
 
-**`do` needs the checker.** Every step is `(NAME <- EXPR)`, the block must
-end with `(return EXPR)`, and it runs under `:elaborate` so the monad
-dictionary can be inferred from the steps:
+**`case` matches an expression.** A definition's clauses match its
+arguments; `case` does the same for one value inside any expression:
+
+```lisp
+(case (Just 1) ((Just x) (+ x 1)) (Nothing 0))   ; 2
+(case (Cons 1 (Cons 2 Nil)) (Nil 0) ((Cons x xs) x)) ; 1
+```
+
+The Idris2 spelling is accepted too, with `of` after the scrutinee and
+`=>` inside each clause:
+
+```lisp
+(case (Just 2) of
+  ((Just x) => (* x 2))
+  (Nothing  => 0))                                ; 4
+```
+
+The scrutinee is inferred once, each pattern is checked against that
+type, and every clause body must agree on the result type. A failed
+match is the same runtime `No matching clause` error a `define` clause
+reports. `case` is a form rather than a macro because its alternatives
+are patterns, not expressions; a macro would have to quote and re-read
+them. `BODY` is a single expression, as in a `define` clause.
+
+**`do` and the monad dictionary.** Every step is `(NAME <- EXPR)` or a
+bare action, and the last statement is the block's result — `(return
+EXPR)` is optional:
 
 ```lisp
 (do (x <- (Just 1)) (y <- (Just 2)) (return (+ x y)))   ; (Just 3)
-(do (x <- (Just 1)) (y <- Nothing)   (return (+ x y)))  ; Nothing
+(do (x <- (Just 1)) (Just (+ x 1)))                     ; (Just 2)
+(do Nothing)                                            ; Nothing
 ```
 
-A `do` that does not end in `(return …)` signals
-`do block must end with (return e)`, and steps drawn from two different
-monads report `Cannot apply …`. Only a **top-level** `do` is desugared
-before checking (`termlisp-eval.el:646`); a nested `do` is desugared at
-evaluation time and is explicitly not elaborated — a known limitation
-recorded at `termlisp-eval.el:668`.
+A type-directed `do` with bindings runs under `:elaborate` so the monad
+dictionary can be inferred from the steps; an explicit
+`(do DICT …)` needs neither `:type-check` nor `:elaborate`. Steps drawn
+from two different monads report `Cannot apply …`. A `do` is desugared
+at every depth — inside a `define` body, a lambda, or another `do` — by
+the checker and elaborator, so a nested type-directed `do` is
+elaborated exactly like a top-level one. A block with no statements, or
+one that ends in `(NAME <- EXPR)`, is rejected. The bound actions need
+not share a value type: a top-level dictionary such as `MaybeDict` is
+generalized and every occurrence of the symbol is instantiated afresh,
+so `(do MaybeDict (x <- (Just 1)) (y <- (Just "s")) (return y))` is
+`(Just s)`.
 
-**There is no `quote`.** `'foo` reads as `(quote foo)` and comes back as
-that two-element list, not as the symbol `foo`:
-
-```
-'foo    => (quote foo)
-'(a b)  => (quote (a b))
-```
-
-### One caveat about `.tls` files
-
-`termlisp-load` — the path `termlisp-load-prelude` and the library use —
-reads a file and evaluates each top-level form as **elisp**. That works
-for the forms it defines macros for: `datatype`, `define`, `rewrite`,
-`reduce`, `class`, `instance` and `:` (`termlisp-load.el:35`). The two
-it does not define a macro for will fail in a `.tls` file with
-`Symbol's function definition is void`:
+**Lux-style monadic `let`.** Lux's monadic `let` puts the monad first and
+the bindings after it, and termlisp reads the same shape:
 
 ```lisp
-(datatype-extension Expr (Add Expr Expr))   ; void: datatype-extension
-(do (x <- (Just 1)) (return x))             ; void: do
+(let MaybeDict ((x (Just 1)) (y (Just 2)))
+  (monad-return MaybeDict (+ x y)))     ; (Just 3)
+
+(let ListDict ((x (Cons 1 (Cons 2 Nil))) (y (Cons 10 Nil)))
+  (monad-return ListDict (+ x y)))      ; (Cons 11 (Cons 12 Nil))
 ```
 
-They are fine everywhere else — the REPL, `termlisp-eval-file` and
-`termlisp-eval` all go through the reader instead. If you need either at
-the top level of a file, evaluate it through `termlisp-eval-file`.
+The shape is unmistakable because the ordinary `let` has a binding list
+where this one has a symbol. The bindings are **sequential**: each right
+hand side is inside the continuations of the ones before it, so it can
+use their names. A binding's left-hand side is a pattern, exactly as a
+`lambda` parameter is; it destructures the value the action produced.
+`_` discards a binding, and `BODY` is itself a computation in `MONAD` —
+there is no implicit `monad-return`, so the body ends with one (or with
+any other action) exactly as in Lux. The monad argument must be a symbol
+naming a `MonadDict`; each binding is desugared to `conjoint (fmap
+(lambda (PATTERN) REST) EXPR)` — Lux's `each`/`conjoint` decomposition
+rather than a primitive bind — so it typechecks under `:type-check`,
+`:elaborate`, or both.
 
-The same caveat reaches `provide` and `require`: they are termlisp
-builtins, and a top-level `(provide "name")` in a file loaded by
-`termlisp-load` would be read as **elisp's** `provide`, which wants a
-symbol. A library that carries a feature name is therefore written for
-the builtin route — which is also what `load` inside termlisp uses, so
-`require` and the REPL banner see it either way a program loads.
+```lisp
+(let MaybeDict (((Pair a b) (Just (Pair 1 2))))
+  (monad-return MaybeDict b))              ; (Just 2)
+```
 
-A termlisp program does not go through `termlisp-load` at all: the
-`load` builtin reads its file with the termlisp reader, so both of
-these forms load from inside termlisp — an extension of a
-`(datatype open ...)` and a top-level `do`, in checked and unchecked
-environments alike. That path also journalled each load — with the
-feature `provide` stamped on it, if the file named itself — which is
-what the `remove` builtin restores and the `require` builtin reads.
+As with a `do` binding, the pattern matches the **unwrapped** value: the
+continuation receives the `x` inside `(Just x)`, not the `(Just x)`
+itself, so `(Just x)` is not a useful pattern in that position.
+
+Lux's other monadic verbs take the dictionary explicitly; termlisp's
+arguments are lazy, so an action argument is not run before the verb
+chooses to run it:
+
+| form | meaning |
+|---|---|
+| `(monad-then MONAD F)` | `\m. monad-conjoint MONAD (monad-fmap MONAD F m)` |
+| `(monad-deferred MONAD A B)` | run `A`, then `B`, and keep `A`'s value |
+| `(monad-if MONAD TEST THEN ELSE)` | bind `TEST`, then choose `THEN` or `ELSE` |
+| `(monad-and MONAD A B)` | run both and return `(Pair a b)` |
+| `(monad-when MONAD TEST ACTION)` | bind `TEST`; run `ACTION` only when it is `True`; return `Unit` |
+
+```lisp
+(monad-if MaybeDict (Just True) (Just 1) (Just 2))   ; (Just 1)
+(monad-and MaybeDict (Just 1) (Just 2))              ; (Just (Pair 1 2))
+(monad-and MaybeDict (Just 1) Nothing)               ; Nothing
+(monad-when MaybeDict (Just True) (Just "ok"))       ; (Just Unit)
+(monad-when MaybeDict Nothing (Just "ok"))           ; Nothing
+```
+
+`monad-deferred`, `monad-and` and `monad-when` each use the monad at two
+different value types, so they are **syntax**, like `do` and the monadic
+`let`; every other verb is an ordinary function. Their expansion repeats
+the dictionary symbol at each use, and a dictionary defined at top level
+is generalized, so each occurrence is instantiated on its own. The bound
+actions therefore need not share a value type:
+
+```lisp
+(let MaybeDict ((x (Just 1)) (y (Just "s")))
+  (monad-return MaybeDict y))                        ; (Just s)
+
+(monad-and MaybeDict (Just 1) (Just "s"))            ; (Just (Pair 1 s))
+(monad-deferred MaybeDict (Just 1) (Just "s"))       ; (Just 1)
+(monad-when MaybeDict (Just True) (Just "s"))        ; (Just Unit)
+```
+
+This works because a dictionary value is now a syntactic value (a
+constructor applied only to values) for the value restriction: building
+the record runs nothing, so its type variables are generalized and each
+use may instantiate them afresh. A dictionary held in a local binding
+that did not generalize is still one value at one instantiation; define
+it at top level, or bind it with a syntactic value, when one expression
+needs it at two types.
+
+**`quote` is the way to write code as data.** `'foo` is the symbol
+`foo`, and `'(a b)` is the two-element list. That is the very data the
+reader returns, so a quotation is the value a macro consumes and
+produces; in checked code the checker gives a quotation a fresh type
+variable, because code has no static type of its own:
+
+```
+'foo    => foo
+'(a b)  => (a b)
+```
+
+`quasiquote` is the template form: `` `(a ,(+ 1 2)) `` answers
+`(a 3)`, and `,@` splices a proper list into the surrounding one. Both
+are ordinary expression syntax, not macro-only.
+
+### Loading a `.tls` file
+
+`termlisp-load` — the path `termlisp-load-prelude` and the library use —
+reads a file with `termlisp-parse-file` and evaluates each top-level form
+as **term-lisp**. There is no Emacs Lisp layer and no host reader
+involved: `datatype`, `datatype-extension`, `define`, `rewrite`,
+`reduce`, `do`, `class`, `instance`, `:`, a top-level `let` (plain or
+monadic) and `provide`/`require` are all just forms of the language, so
+nothing has to be re-spelled for a file.
+
+```lisp
+(datatype-extension Expr (Add Expr Expr))   ; a top-level form like any other
+(let MaybeDict ((x (Just 1))) (monad-return MaybeDict (+ x 1)))
+(provide "my-library")
+```
+
+The load is one batch and one transaction. A name a later form declares
+is knowable while an earlier one is checked, forward references are
+linked once the file has run, and coverage is flushed once at the end.
+Success journals the file, with any feature `provide` stamped on the
+record, so `remove` can undo the whole load and `require` can find it;
+failure restores the environment and installs nothing. Loading only
+reads the file: the magic string is an editor hint that the reader skips
+as a comment, and nothing writes it back.
+
+`termlisp-eval-file` runs a file the same way but does not journal it.
+The `load` builtin uses the same path from inside a program, so a
+library loads identically whichever route reaches it.
+
+### Macros
+
+A macro is term-lisp code that runs while a form is being read into the
+program, not while the program runs. The code it consumes and produces
+is the same data the reader returns — symbols, numbers, strings and
+conses — so `Code` is not a second syntax tree: it is a quotation. A
+macro is therefore an ordinary function from code to code.
+
+There are two spellings:
+
+```lisp
+;; A pattern macro: parameters are patterns over syntax, and clauses
+;; with the same name are tried in order.
+(macro (unless 'True body) `Unit)
+(macro (unless 'False body) body)
+(macro (unless test body) `(if ,test Unit ,body))
+
+;; A raw macro: the expression evaluates now to a function of one
+;; argument, the list of argument forms.
+(macro twice
+  (lambda (args) `(Pair ,(code-head args) ,(code-head args))))
+```
+
+A pattern parameter is read like a `define` parameter:
+
+| parameter | matches |
+|---|---|
+| `x` | any form; binds the syntax as `x` |
+| `'LITERAL` | exactly that piece of code |
+| `(Ctor p...)` | a form whose head is the symbol `Ctor` |
+| `(:list x)` | the remaining argument forms, collected as a list |
+
+The body returns one form, or `(splice FORM...)` to expand a top-level
+call into several forms:
+
+```lisp
+(macro (define-two)
+  (splice (code-list 'define (code-list 'one) 1)
+          (code-list 'define (code-list 'two) 2)))
+```
+
+`quote`, `quasiquote`, `unquote` and `unquote-splicing` build forms;
+`gensym` invents a fresh uninterned name for hygiene. When pattern
+matching is not enough, `code-head`, `code-tail`, `code-cons`,
+`code-list`, `code-length`, `code-append`, `code-reverse` and
+`code-null?` manipulate a form as a list, while `symbol?`, `string?`,
+`number?`, `symbol->string` and `string->symbol` inspect its atoms.
+`macroexpand-1` and `macroexpand` show what an expansion produces.
+
+Expansion happens before checking and evaluation, over a whole
+submission or file in order. That gives the rules:
+
+- A macro must be defined before the first form that uses it.
+- A `macro` definition is consumed by expansion: it declares syntax and
+  produces no value.
+- An expansion may produce definitions that belong to the same batch,
+  and a macro may expand into further macro calls.
+- A macro body is not type-checked; it runs at expansion time. It may
+  use the prelude, the builtins and anything an earlier load brought in.
+  It **cannot** call a function defined later in the same batch, because
+  the expansion pass runs before that batch's definitions are evaluated
+  (building code with quasiquote needs no function at all).
+- Expansion past `tl-expand-limit` levels is refused rather than looped
+  on.
+
+Macros live in the environment (`tl-env-macros`), so they are snapshotted
+with a load and undone by `remove`, and a REPL submission registers them
+for the next one.
+
+The prelude's `when` and `unless` are the Lux shape: the arm not taken is
+`Unit`, so a non-literal test makes both arms `Unit` in the `if` they
+expand to, and the body has to be a `Unit` action too. A literal test is
+decided at expansion instead, which is why `(when True 1)` answers `1`:
+
+```lisp
+(when True 1)    => 1
+(when False 1)   => Unit
+(unless False 1) => 1
+(unless True 1)  => Unit
+```
+
+The prelude also carries the Idris2-flavoured syntax that can be built
+from code alone. `let*` is the sequential `let ... in` spelling: each
+binding's right-hand side sees the bindings before it, where an ordinary
+`let` is parallel. The bindings are patterns, exactly as in `let`:
+
+```lisp
+(let* ((x 1) (y (+ x 1))) y)                  ; 2
+(let* (((Just n) (Just 41)) (m (+ n 1))) m)   ; 42
+```
+
+`if-then-else` is Idris's `if ... then ... else` word order, expanding
+to the prelude's two-clause `if`. The `assert` family is erased at run
+time: `(assert e)` and `(assert_total e)` are `e`, and
+`(assert_smaller smaller e)` is `e`. They are the places to say what a
+termination checker would need to know; termlisp has no such checker,
+so the hints change nothing and only document intent. `case`, which
+cannot be a macro, is in the expression table above.
 
 ### Patterns
 
@@ -342,7 +614,8 @@ a compiled one:
 | `(:literal EXPR)` | `(lit EXPR)` | compare with the value of `EXPR` |
 | `(:dot EXPR)` | `(dot EXPR)` | same value test, and say what it means |
 | `(Ctor P...)` | `(con ...)` | destructure a constructor |
-| `(:list NAME)` | `(rest . NAME)` | bind the remaining sequence elements |
+| `(:list NAME)` | `(rest . NAME)` | bind the remaining syntax elements of a macro |
+| `(:rest NAME)` | `(list-rest . NAME)` | bind the remaining arguments as a `List` |
 | `(:lambda NAME)` | `(lam . NAME)` | bind a function value |
 | `(guard PAT EXPR)` | | `PAT` must match *and* `EXPR` must be `True` |
 | `(or P...)` / `(and P...)` | | alternatives, or conjunction |
@@ -352,15 +625,23 @@ constructor position, in which case it is that constructor. Repeating a
 variable inside one pattern is a *constraint*, not a shadow: both
 occurrences must bind equal values.
 
-`(:list NAME)` must be the **last** pattern in its list; anything after
-it signals `` `:list' pattern must be last ``. A `guard` also needs its
-test to reduce to the literal `True` — anything else counts as a failed
-match rather than an error.
+A rest pattern must be the **last** pattern in its list; anything after
+it signals `A rest pattern must be last`. A `guard` also needs its test
+to reduce to the literal `True` — anything else counts as a failed match
+rather than an error.
+
+The two rest spellings are deliberately different. `(:list NAME)` binds
+the remaining *syntax* elements as a host list, which is what macros such
+as `let*` consume. `(:rest NAME)` is the runtime parameter: it binds the
+remaining arguments as a termlisp `List`, and a dotted tail is its
+shorthand. `(:list NAME)` therefore keeps its meaning inside a macro
+even though both tags share one matcher.
 
 ```lisp
 (define (car (Pair a b)) a)          ; destructuring
 (define (is-zero (:literal 0)) True) ; value matching
-(define (list (:list rest)) rest)    ; remaining arguments
+(define (list (:list rest)) rest)    ; macro syntax, not runtime values
+(define (collect . rest) rest)       ; runtime List of the arguments
 (define (map a (:lambda fun)) (fun a)) ; passing a function
 ```
 
@@ -379,9 +660,9 @@ checker what stands at a position a constructor pattern could not name:
 ```
 
 The compiled tag is `dot`, but the surface spelling carries the colon,
-like `:literal`, `:list` and `:lambda`. Writing `(dot (plus n m))` makes
-`dot` a constructor name and fails with `Unknown constructor in pattern:
-dot`.
+like `:literal`, `:list`, `:rest` and `:lambda`. Writing
+`(dot (plus n m))` makes `dot` a constructor name and fails with
+`Unknown constructor in pattern: dot`.
 
 At the value level it constrains nothing a literal would not. What it buys
 is at the type level: `tl-clause--pattern-term` hands the checker the term
@@ -428,8 +709,9 @@ explicitly and work in either mode. `Ziplist` wraps a list as the
 applicative that zips — `ap` pairs element by element and truncates at
 the shortest side, and `pure` delivers one element, since eager lists
 carry no `repeat` to stand for the lawful identity — and it carries
-`Functor`, `Applicative` and `Foldable` instances, as cats gives it,
-plus a `Traversable` walk cats does not ship.
+`Functor`, `Applicative`, `Foldable` and `Traversable` instances.  This
+tower is the prelude's own termlisp implementation, not a binding to a
+host monad library.
 
 Types are propositions and programs are proofs, so the prelude carries the
 constructive connectives:
@@ -590,8 +872,8 @@ runs instead of the plain checker.
 Two rows deserve more than the table gives them.
 
 **`:occurs-check` is off by default, everywhere.** It is read by the plain
-typechecker (`termlisp-types.el:2049`, `:2149`) as well as the elaborator
-(`termlisp-elaborate.el:178`), so it is not something elaboration does —
+typechecker (`termlisp-types.el:2178`, `:2321`) as well as the elaborator
+(`termlisp-elaborate.el:191`), so it is not something elaboration does —
 it gates `Infinite type: %S unifies with %S` for whatever checker is
 running. Turn it on when you suspect a type is looping back on itself;
 leave it off when a program that should be fine is failing with that
@@ -609,9 +891,51 @@ to select anything.
 Numeric literals are inferred `Int` regardless of their runtime
 representation, so `sin`/`cos`/`tan`/`exp`/`log`/`sqrt` are typed
 `Int -> Int`, and so are the roundings `floor`/`ceiling`/`round`,
-which answer a whole number in any case. The exact numeric tower
-(`tl-fraction`, `tl-complex`, `tl-bigfloat`, `tl-num-*`) is polymorphic
-underneath.
+which answer a whole number in any case. Rational and complex literals
+are likewise `Int`: the static tower has no subtyping, and what the
+checker needs for `1/2` is that it is a value rather than a call.
+
+The run-time tower is R6RS-shaped. Its domains are exact integers
+(Elisp bignums), exact rationals (`frac` conses), inexact reals
+(Elisp doubles and Calc `float` conses) and complex numbers (`cplx`
+conses); every value is a number, every real is complex, and the
+standard predicates distinguish them by value rather than by
+representation:
+
+```lisp
+(number? 1/2)        ; True
+(rational? 1/2)      ; True
+(integer? 4/2)       ; True
+(exact? 1/2)         ; True
+(inexact? 0.5)       ; True
+(complex? 1)         ; True
+```
+
+`+`, `-`, `*`, `/`, `<`, `<=`, `>`, `>=`, `=`, `zero?`, `even?`,
+`odd?`, `floor`, `ceiling`, `round`, `truncate`, `expt`/`^`, `quo` and
+`mod` all dispatch through the tower. Exact division is exact:
+`(/ 1 3)` is `1/3`, while `(/ 8 2)` keeps its native integer `4`.
+Native integers and doubles stay on the fast path; only an operand on
+the exact tower pays for Calc. The R6RS surface also includes
+`complex?`, `real?`, `rational?`, `integer?`, `exact?`, `inexact?`,
+`exact-integer?`, `nan?`, `infinite?`, `finite?`, `real-part`,
+`imag-part`, `numerator`, `denominator`, `magnitude`, `angle`,
+`make-rectangular`, `make-polar`, `exact`, `inexact`, `exact->inexact`,
+`inexact->exact`, `quotient`, `remainder`, `modulo`, `number->string`
+and `string->number`.
+
+The arithmetic, comparison and boolean operators are variadic in the
+Lisp tradition, not just binary. `(+ 1 2 3 4)` is `10`, `(+)` is `0`,
+`(*)` is `1`, `(- 10 1 2)` is `7`, `(/ 2)` is the reciprocal `1/2`,
+`(< 1 2 3)` chains like Scheme's, and `(gcd 12 18 24)` and
+`(lcm 4 6 8)` fold. `and`/`or` take any number of `Bool`s (and
+short-circuit), `append`/`string-append` fold, and the identities are
+Scheme's: `(and)` is `True`, `(or)` is `False`, `(gcd)` is `0`,
+`(lcm)` is `1`. A two-operand call is exactly the curried definition
+the prelude writes; a longer call is rewritten into nested two-operand
+calls before checking and running, just as `list` is rewritten into
+`Cons` applications below. A local binding shadows the operator, so a
+lambda parameter named `+` keeps its own arity.
 
 Variadic `list` has no fixed arity to express as a curried arrow, so it is
 expanded to nested `Cons` applications in both the evaluator and the type
@@ -664,8 +988,8 @@ API:
   clauses, datatypes, types — so its names are unknown again; a file
   loaded inside another load comes out with that load rather than on
   its own.
-- `provide` / `require` — library names, elisp's `provide`/`require`
-  over the same machinery. A file that ends with
+- `provide` / `require` — library names, over the same journal machinery
+  elisp's `features` list provides. A file that ends with
   `(provide "geometry")` stamps that feature onto the record of the
   load it ran inside; the per-environment journal of loads *is* the
   `features` list, so `remove` deletes a feature with the record that
@@ -681,6 +1005,12 @@ API:
   loaded for is refused rather than loaded forever, and `remove` and
   the REPL banner accept a feature name wherever they name a loaded
   library.
+- Macro-time helpers — `splice`, `code-head`, `code-tail`, `code-cons`,
+  `code-list`, `code-append`, `code-reverse`, `code-length`,
+  `code-null?`, `symbol?`, `string?`, `number?`, `symbol->string`,
+  `string->symbol`, `gensym`, `macroexpand` and `macroexpand-1`. These
+  are the primitives a macro body uses; [Macros](#macros) is how they
+  fit together.
 
 The prelude defines the booleans, pairs, `Either`/`Void`, lists, `Nat`,
 `Vec`, `Fin`, `Eq`, monads and type classes, the categorical tower —
@@ -870,7 +1200,8 @@ rows, and the `eval` rows are `termlisp-eval-error`.
 | eval | `TGR fuel exhausted` | `(reduce (spin Zero))` with `:fuel 30` — the graph rewriter's step budget |
 | eval | `Cannot extend non-open datatype Bool` | `(datatype-extension Bool (Meh))` |
 | eval | `Division by zero` | `(/ 1 0)` |
-| eval | `do block must end with (return e)` | a `do` whose last step is not `(return …)` |
+| eval | `do requires at least one statement` | `(do)` |
+| eval | `do cannot end with a binding` | `(do (x <- (Just 1)))` |
 | eval | `<<loop>> detected while forcing a thunk` | a thunk that forces itself |
 | builtins | `+ expects 2 arguments, got 3` | wrong arity on a primitive — `termlisp-type-error`, raised at *runtime* |
 
@@ -1145,6 +1476,7 @@ outside the match still reached, nil when every cut was local.
 | `datatypes`, `constructors` | datatype declarations and their constructors |
 | `type-env`, `sig-env`, `kind-env` | inferred schemes, declared signatures, kinds |
 | `class-env`, `instance-env`, `method-env` | type classes and their dictionaries |
+| `macros` | user macros, as `tl-macro` objects |
 | `globals` | global bindings |
 | `options` | the option plist |
 | `current` | a linked environment, if any |
@@ -1338,7 +1670,7 @@ termlisp-reader.el      ; S-expression reader
 termlisp-machine.el     ; runtime objects (thunks, closures, functions)
 termlisp-pattern.el     ; pattern parsing and matching
 termlisp-builtins.el    ; primitive functions
-termlisp-numeric.el     ; Fraction/Complex/Bigfloat tower over Calc
+termlisp-numeric.el     ; R6RS-shaped numeric tower over Calc
 termlisp-types.el       ; HM inference over the term graph
 termlisp-kinds.el       ; kind inference
 termlisp-free-vars.el   ; free type variables of a type graph
@@ -1346,8 +1678,8 @@ termlisp-ir-types.el    ; HM typing for the lowering IR
 termlisp-resolve.el     ; unification-driven overload resolution
 termlisp-elaborate.el   ; dictionary-passing elaborator
 termlisp-exhaust.el     ; coverage / exhaustiveness checking
-termlisp-eval.el        ; lazy TCO evaluator, `do', top-level forms
-termlisp-load.el        ; load .tls files as elisp
+termlisp-eval.el        ; lazy TCO evaluator, macros, `do', top-level forms
+termlisp-load.el        ; load .tls files into an environment
 termlisp-graph.el       ; term-graph rewriting core
 termlisp-graph-unify.el ; graph unification (union-find)
 termlisp-dpo.el         ; Double-Pushout rewriting, simulated via SPO
@@ -1376,7 +1708,9 @@ follow a citation, check out `dev`, or browse
 
 Termlisp has no external packages: `termlisp.el`'s `Package-Requires`
 names only Emacs itself (27.1). The exact numeric tower rides on Emacs
-Calc, which ships with Emacs. With elpaca:
+Calc, which ships with Emacs, and the monads and category classes are
+implemented in `termlisp-prelude.tls`; there is no `cats` dependency. With
+elpaca:
 
 ```elisp
 (elpaca (termlisp :host github :repo "ningxilai/termlisp" :files (:defaults "*.tls")))
@@ -1391,7 +1725,7 @@ make compile   ; byte-compile
 make clean     ; remove .elc files
 ```
 
-The ERT suite lives on `dev` (`make test` there runs it; 562 tests).
+The ERT suite lives on `dev` (`make test` there runs it; 921 tests).
 
 ## Scope
 

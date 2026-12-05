@@ -63,23 +63,41 @@ Return the extended bindings."
   (tl-ir-infer-seq env (cdr expr) nil))
 
 (defun tl-infer-ir-Let (env expr)
-  "Infer `(Let ((NAME EXPR) ...) BODY...)'.
-During dictionary-passing elaboration a binding whose type generalizes
-with class constraints is recorded in `tl-elab-let-dicts' and bound
-polymorphically so its dictionary can be abstracted.  Everywhere else the
-value restriction decides, via `tl-ir-bind-let-binding'."
+  "Infer `(Let ((PATTERN EXPR) ...) BODY...)'.
+A binding's left-hand side is read as a pattern, exactly as a `lambda'
+parameter is: `(let (((Pair a b) V)) BODY)' destructures V.  A plain
+name keeps `let'-polymorphism under the value restriction; a compound
+pattern binds its variables monomorphically, just as the lambda
+parameters the evaluator lowers it to would.  During dictionary-passing
+elaboration a binding whose type generalizes with class constraints is
+recorded in `tl-elab-let-dicts' and bound polymorphically so its
+dictionary can be abstracted.  Everywhere else the value restriction
+decides, via `tl-ir-bind-let-binding'."
   (let ((b nil) (env2 env))
     (dolist (binding (nth 1 expr))
-      (let* ((name (car binding))
+      (let* ((pat (car binding))
              (tl-infer-constraints nil)
              (r (tl-infer (tl-zonk-env env b) (cadr binding)))
              (ty (tl-apply-bindings (car r) b)))
         (setq b (tl-compose-bindings b (cdr r)))
-        (setq env2
-              (tl-tenv-extend
-               env2
-               (list (cons name
-                           (tl-ir-bind-let-binding env binding ty b)))))))
+        (let* ((zenv (tl-zonk-env env b))
+               (pr (tl-infer-pattern zenv pat ty))
+               (locals (car pr))
+               (plain (and (symbolp pat)
+                           (not (eq pat '_))
+                           (not (tl-constructor-name-p zenv pat))))
+               (entries
+                (mapcar
+                 (lambda (cell)
+                   (cons (car cell)
+                         (if plain
+                             (tl-ir-bind-let-binding
+                              env binding
+                              (tl-apply-bindings (cdr cell) b) b)
+                           (tl-apply-bindings (cdr cell) b))))
+                 locals)))
+          (setq b (tl-compose-bindings b (cdr pr))
+                env2 (tl-tenv-extend env2 entries)))))
     (tl-ir-infer-seq env2 (cddr expr) b)))
 
 (defun tl-ir-bind-let-binding (env binding ty bindings)
@@ -104,7 +122,7 @@ solved against the bindings that produced them -- the same way
 `tl-infer-constant' closes a definition.  STRICT drops while elaborating,
 which has always swallowed an unsolved constraint there; letting it
 signal is the behavior `tl-infer-constant' shows for a definition."
-  (if (tl-syntactic-value-p (cadr binding))
+  (if (tl-syntactic-value-p (cadr binding) env)
       (tl-ir-generalize-binding env binding ty bindings (not tl-elab-active))
     ty))
 
@@ -299,21 +317,85 @@ variable that is deliberately being used at several."
 (defun tl-infer-ir-quote (_env _expr)
   (cons (tl-fresh-tvar) nil))
 
+;; A quasiquotation and the two expository expanders answer code.  Code
+;; has no static type in this language -- it is the same data the reader
+;; returns -- so the checker gives the whole form a fresh variable, just
+;; as it does for `quote'.  The important case is a macro body, which is
+;; never checked; these rules keep a quotation used at the top level or
+;; inside an ordinary expression from being reported as an unknown
+;; function.
+(defun tl-infer-ir-code (_env _expr)
+  "Give a form that produces code a fresh type variable.
+Code has no static type here, so the quotation or expansion is usable
+wherever its context asks for a value; the form itself is not traversed."
+  (cons (tl-fresh-tvar) nil))
+
+(defun tl-infer-ir-code-args (env expr)
+  "Infer EXPR's arguments in ENV and answer a fresh variable for its result.
+The variadic code helpers have no arity to register a scheme for; this
+still walks the arguments, so an unknown name inside one is caught."
+  (let ((bindings nil))
+    (dolist (arg (cdr expr))
+      (let ((r (tl-infer (tl-zonk-env env bindings) arg)))
+        (setq bindings (tl-compose-bindings bindings (cdr r)))))
+    (cons (tl-fresh-tvar) bindings)))
+
 ;;; Application forms.
 
 (defun tl-ir-apply (_env ftype arg-types bindings)
   "Unify FTYPE with the arrow ARG-TYPES -> R and return (R . BINDINGS).
-An arity mismatch (tuples vs curried parameters) is tolerated: the
-result is left unconstrained rather than aborting the whole program."
-  (let ((res (tl-fresh-tvar))
-        (want nil))
-    (setq want res)
-    (dolist (at (reverse arg-types))
-      (setq want (tl-tarrow at want)))
-    (let ((r (tl-unify-types (tl-apply-bindings ftype bindings) want bindings)))
-      (if (car r)
-          (cons (tl-apply-bindings res (cdr r)) (cdr r))
-        (cons res bindings)))))
+A variadic tail consumes every remaining argument, exactly as a direct
+call does.  An arity mismatch (tuples vs curried parameters) is
+tolerated: the result is left unconstrained rather than aborting the
+whole program."
+  (let ((cur (tl-type-variadic-normalize (tl-apply-bindings ftype bindings)))
+        (ats arg-types)
+        (failed nil))
+    (while (and ats (not failed))
+      (let ((deref (tl-type-deref cur)))
+        (if (tl-tvariadic-p deref)
+            (let ((fixed (tl-tvariadic-fixed deref))
+                  (rest (tl-tvariadic-rest deref))
+                  (result (tl-tvariadic-result deref)))
+              (if fixed
+                  (let ((u (tl-unify-types (car ats) (car fixed) bindings)))
+                    (if (car u)
+                        (progn
+                          (setq bindings (cdr u)
+                                ats (cdr ats))
+                          (setq cur (cond
+                                     ((cdr fixed)
+                                      (tl-tvariadic (cdr fixed) rest result))
+                                     (ats
+                                      (tl-tvariadic nil rest result))
+                                     (t result))))
+                      (setq failed t)))
+                (dolist (at ats)
+                  (unless failed
+                    (let ((u (tl-unify-types at rest bindings)))
+                      (if (car u)
+                          (setq bindings (cdr u))
+                        (setq failed t)))))
+                (unless failed
+                  (setq cur result
+                        ats nil))))
+          (let ((res (tl-fresh-tvar)))
+            (let ((u (tl-unify-types deref (tl-tarrow (car ats) res)
+                                     bindings)))
+              (if (car u)
+                  (setq bindings (cdr u)
+                        cur (tl-apply-bindings res bindings)
+                        ats (cdr ats))
+                (setq failed t)))))))
+    (cond
+     (failed (cons (tl-fresh-tvar) bindings))
+     ;; Exactly the fixed arguments of a variadic function: the call has
+     ;; an empty rest list, not a pending function.
+     ((and (null ats)
+           (tl-tvariadic-p (tl-type-deref cur))
+           (null (tl-tvariadic-fixed (tl-type-deref cur))))
+      (cons (tl-tvariadic-result (tl-type-deref cur)) bindings))
+     (t (cons cur bindings)))))
 
 (defun tl-infer-ir-funcall (env expr)
   (let* ((rf (tl-infer env (nth 1 expr)))
@@ -368,6 +450,9 @@ result is left unconstrained rather than aborting the whole program."
      (cons (tl-tcon 'Ref (list (tl-apply-bindings (car r) (cdr r))))
            (cdr r)))))
 (tl-ir-register 'quote #'tl-infer-ir-quote)
+(tl-ir-register 'quasiquote #'tl-infer-ir-code)
+(tl-ir-register 'macroexpand #'tl-infer-ir-code)
+(tl-ir-register 'macroexpand-1 #'tl-infer-ir-code)
 (tl-ir-register 'funcall #'tl-infer-ir-funcall)
 (tl-ir-register 'ApplyTuple #'tl-infer-ir-ApplyTuple)
 (tl-ir-register '- #'tl-infer-ir-minus)
@@ -494,6 +579,33 @@ result is left unconstrained rather than aborting the whole program."
 (tl-register-builtin-type 'require
   (tl-tscheme nil (tl-tarrow (tl-tstring) (tl-tunit))))
 
+;; Macro-time helpers.  `Code' is term-lisp data, and the value universe
+;; has no `Code' type, so a helper that builds or destructures syntax
+;; answers a fresh variable, exactly as `quasiquote' does above.  The
+;; variadic ones (`code-list', `code-append', `splice') have no fixed
+;; arity to register, so they are head rules; the others get schemes.
+;; Their arguments are still inferred -- a typed call with an unknown
+;; symbol in it is an error like any other.
+(dolist (name '(code-list code-append splice))
+  (tl-ir-register name #'tl-infer-ir-code-args))
+(let ((a (tl-fresh-tvar)))
+  (dolist (name '(code-null? symbol? string? number?))
+    (tl-register-builtin-type name
+      (tl-tscheme (list a) (tl-tarrow a (tl-tbool))))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'code-length
+    (tl-tscheme (list a) (tl-tarrow a (tl-tint)))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'symbol->string
+    (tl-tscheme (list a) (tl-tarrow a (tl-tstring)))))
+(let ((a (tl-fresh-tvar)) (r (tl-fresh-tvar)))
+  (dolist (name '(code-head code-tail code-reverse string->symbol gensym))
+    (tl-register-builtin-type name
+      (tl-tscheme (list a r) (tl-tarrow a r)))))
+(let ((a (tl-fresh-tvar)) (b (tl-fresh-tvar)) (r (tl-fresh-tvar)))
+  (tl-register-builtin-type 'code-cons
+    (tl-tscheme (list a b r) (tl-tarrow a (tl-tarrow b r)))))
+
 ;;; HM schemes for the exact-numeric IR helpers.
 ;;
 ;; These model Aldor's `Integer'/`DoubleFloat' tower, where an exact operand
@@ -522,10 +634,58 @@ result is left unconstrained rather than aborting the whole program."
   (tl-register-builtin-type 'tl-bigfloat
     (tl-tscheme (list a) (tl-tarrow a (tl-tarrow (tl-tint) a)))))
 
+;;; R6RS-style number tower schemes.
+;;
+;; The tower is a value-level hierarchy, so these are as polymorphic as
+;; the tower's own constructors: a predicate answers Bool for anything,
+;; an accessor or conversion maps one tower value to another, and the
+;; constructors answer a fresh result.  No subtyping is claimed, because
+;; HM has none; what keeps the tower usable under `:type-check' is that
+;; the constructors are polymorphic, so a fraction or complex flows
+;; into a context that was written for `Int'.
+
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(number? complex? real? rational? integer?
+               exact? inexact? exact-integer? nan? infinite? finite?))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a (tl-tbool))))))
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(real-part imag-part numerator denominator magnitude angle
+               exact inexact exact->inexact inexact->exact))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a a)))))
+(let ((r (tl-fresh-tvar)))
+  (tl-register-builtin-type 'make-rational
+    (tl-tscheme (list r)
+                (tl-tarrow (tl-tint) (tl-tarrow (tl-tint) r)))))
+(let ((a (tl-fresh-tvar)) (r (tl-fresh-tvar)))
+  (dolist (n '(make-rectangular make-polar))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a r) (tl-tarrow a (tl-tarrow a r))))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'num-eq
+    (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a (tl-tbool))))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'number->string
+    (tl-tscheme (list a) (tl-tarrow a (tl-tstring)))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'string->number
+    (tl-tscheme (list a) (tl-tarrow (tl-tstring) a))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'expt
+    (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a)))))
+(tl-register-builtin-type 'truncate
+  (tl-tscheme nil (tl-tarrow (tl-tint) (tl-tint))))
+(dolist (n '(quotient remainder modulo))
+  (tl-register-builtin-type n
+    (tl-tscheme nil
+                (tl-tarrow (tl-tint) (tl-tarrow (tl-tint) (tl-tint))))))
+
 ;;; Handle / reference types.
 
 (defconst tl-ir-value-type-names
-  '(Int DoubleFloat Bool Char String List Unit -> Record Union)
+  '(Int Rational Real Complex Number DoubleFloat
+    Bool Char String List Unit -> Record Union)
   "Type constructors whose values are immutable, substitutable values.
 A `Record'/`Union' is value-like here (its fields are extracted, not
 aliased); reference/handle types are the complement.")

@@ -49,18 +49,6 @@
 (defvar termlisp--current-env nil
   "Dynamically bound evaluation context during `tl-run'.")
 
-(defvar termlisp--load-env nil
-  "Term-lisp environment used while loading `.tls' files.
-Defined in `termlisp-load.el'; declared here so `termlisp-load-prelude'
-byte-compiles without a free-variable warning.")
-
-(defconst termlisp--magic-string
-  ";;; -*- lexical-binding: t; mode: scheme; -*-"
-  "First-line magic string marking a term-lisp (.tls) source file.
-It names `scheme-mode' because that is the language the file is
-written in; it is only read as elisp.  `load' ignores the file-local
-part, so the line decides how the buffer looks and nothing else.")
-
 ;;; Thunks ---------------------------------------------------------------
 
 (defun tl-force (value)
@@ -104,6 +92,16 @@ part, so the line decides how the buffer looks and nothing else.")
   "Extend BASE-ENV binding PARAMS to thunks of ARGS evaluated in CALLER-ENV."
   (tl-bind-param-thunks params (tl-make-arg-thunks args caller-env) base-env))
 
+(defun tl-compile-lambda-params (params env)
+  "Compile PARAMS as term-lisp patterns using the constructors of ENV.
+A bare symbol that names a nullary constructor is a constructor pattern,
+exactly as it is in a `define' clause.  A dotted tail or a bare symbol
+is first read as the canonical `(:rest NAME)' parameter."
+  (mapcar (lambda (p)
+            (tl-pattern-parse
+             p (lambda (s) (gethash s (tl-env-constructors env)))))
+          (tl-params-normalize params)))
+
 ;;; Clause selection -----------------------------------------------------
 
 (cl-defstruct (tl-clause (:constructor tl-make-clause (name params body)))
@@ -136,11 +134,18 @@ part, so the line decides how the buffer looks and nothing else.")
       (setq clauses (cdr clauses)))
     result))
 
+(defun tl-params-rest-p (params)
+  "Non-nil when compiled PARAMS has a rest parameter.
+Both the macro spelling `rest' and the runtime `list-rest' absorb the
+remaining arguments."
+  (cl-some (lambda (p) (memq (car-safe p) '(rest list-rest))) params))
+
 (defun tl-clause-arity (clause)
   "Return the number of arguments CLAUSE binds.
 That is its parameter count less any `rest' parameter, which
 absorbs whatever else the call supplies."
-  (cl-count-if-not (lambda (p) (eq (car p) 'rest)) (tl-clause-params clause)))
+  (cl-count-if-not (lambda (p) (memq (car-safe p) '(rest list-rest)))
+                   (tl-clause-params clause)))
 
 (defun tl-clauses-min-arity (clauses)
   "Return the smallest arity among CLAUSES."
@@ -189,12 +194,28 @@ produces.  LABEL names the callee in the no-clause error."
                      (append (tl-partial-args fv) arg-thunks)
                      label))
    ((tl-closure-p fv)
-    (let ((params (tl-closure-params fv)))
-      (if (< (length arg-thunks) (length params))
+    (let* ((params (tl-closure-params fv))
+           (arity (cl-count-if-not
+                   (lambda (p) (memq (car-safe p) '(rest list-rest)))
+                   params))
+           (has-rest (tl-params-rest-p params)))
+      (if (< (length arg-thunks) arity)
           (tl-make-partial fv arg-thunks)
-        (list (tl-closure-body fv)
-              (tl-bind-param-thunks params arg-thunks (tl-closure-env fv))
-              (nthcdr (length params) arg-thunks)))))
+        (let ((m (tl-match-seq
+                  params
+                  (if has-rest
+                      arg-thunks
+                    (cl-subseq arg-thunks 0 arity))
+                  nil (tl-match-ctx-for-eval))))
+          (unless m
+            (signal 'termlisp-eval-error
+                    (list (format "No matching clause for lambda %S"
+                                  (tl-closure-params fv)))))
+          (list (tl-closure-body fv)
+                (append (cdr m) (tl-closure-env fv))
+                (if has-rest
+                    nil
+                  (nthcdr arity arg-thunks)))))))
    ((tl-function-p fv)
     (tl-apply-clauses (tl-function-clauses fv) arg-thunks label))
    ((and (symbolp fv)
@@ -222,13 +243,432 @@ result.  LABEL names the callee in errors."
     (tl-make-function (gethash fv (tl-env-functions termlisp--current-env))))
    (t fv)))
 
+;;; User macros ----------------------------------------------------------
+;;
+;; A macro is ordinary term-lisp code that runs while a form is being
+;; read into a program, not while the program runs.  The code it consumes
+;; and produces is the same data the reader returns: symbols, numbers,
+;; strings and conses.  That is what makes the system Lux-like without a
+;; second syntax tree type -- `Code' is just term-lisp data.
+;;
+;; Two definition spellings are accepted, both Lux-shaped in intent:
+;;
+;;   (macro (NAME PATTERN...) BODY)
+;;       A pattern-matching macro.  PATTERN is read exactly like a
+;;       `define' parameter, except that a bare name binds a piece of
+;;       syntax and `'LITERAL' matches that literal code.  Repeated
+;;       clauses with the same NAME match in order.
+;;
+;;   (macro NAME EXPR)
+;;       A raw macro function.  EXPR is evaluated now to a function of
+;;       one argument, the list of argument forms, and its result is the
+;;       expansion.  This is the `Macro = List Code -> List Code' shape
+;;       Lux uses when the template syntax is not enough.
+;;
+;; A body returns either one form or `(splice FORM...)', which at top
+;; level expands to several forms.  `quote', `quasiquote', `unquote' and
+;; `unquote-splicing' build those forms; `gensym' makes a fresh name for
+;; hygiene, and `code-head'/`code-tail'/`code-list' manipulate syntax as
+;; a list when pattern matching is not enough.
+
+(cl-defstruct (tl-macro (:constructor tl-make-macro (name)))
+  "One user macro.  Exactly one of CLAUSES and FUNCTION is normally set.
+CLAUSES is a list of `tl-clause' objects for the pattern spelling;
+FUNCTION is the expansion function for the raw spelling."
+  name clauses function)
+
+(cl-defstruct (tl-splice (:constructor tl-make-splice (forms)))
+  "A macro result that expands to several forms, in FORMS."
+  forms)
+
+(defvar tl-expand-depth 0
+  "Current nesting depth of macro expansion.
+A macro that expands to itself would otherwise loop forever; the depth
+is bounded by `tl-expand-limit'.")
+
+(defconst tl-expand-limit 40
+  "How deeply macro expansion may nest before it is refused.
+Each level of expansion costs a few dozen host frames -- the expander
+calls the macro, runs its body and quasiquotes the result -- so the
+bound is comfortably below `max-lisp-eval-depth': the point is to report
+the loop as a macro error, not to hand the host a stack overflow.")
+
+(defun tl--macro-conflict (name what)
+  "Signal that macro NAME is being redefined in a conflicting style.
+WHAT describes the style the existing definition used, for the message."
+  (signal 'termlisp-eval-error
+          (list (format "macro %s is already defined as a %s"
+                        name what))))
+
+(defun tl-macro-parse-param (param)
+  "Read macro parameter PARAM as a pattern over syntax.
+A quoted parameter, `'LITERAL', matches exactly that piece of code.  A
+bare name binds syntax; a list destructures a form; `(:list NAME)' binds
+the remaining arguments."
+  (cond
+   ((and (consp param) (eq (car param) 'quote) (= (length param) 2))
+    (list 'code (cadr param)))
+   ((and (consp param) (eq (car param) :code) (= (length param) 2))
+    (list 'code (cadr param)))
+   (t (tl-pattern-parse param nil))))
+
+(defun tl-register-macro (env form)
+  "Register the top-level `macro' FORM in ENV and return its name.
+FORM is either `(macro (NAME PATTERN...) BODY)' or `(macro NAME EXPR)'.
+The first spelling appends a clause; the second evaluates EXPR now and
+installs the resulting function.  A name may not mix the two spellings."
+  (let ((target (cadr form)))
+    (cond
+     ((consp target)
+      (let* ((name (car target))
+             (params (mapcar #'tl-macro-parse-param (cdr target)))
+             (body (caddr form))
+             (old (gethash name (tl-env-macros env))))
+        (unless (symbolp name)
+          (signal 'termlisp-eval-error
+                  (list (format "macro name must be a symbol: %S" name))))
+        (unless body
+          (signal 'termlisp-eval-error
+                  (list (format "macro %s requires a body" name))))
+        (when (and old (tl-macro-function old))
+          (tl--macro-conflict name "raw function"))
+        ;; Build a fresh struct rather than appending to the one the
+        ;; environment already holds: a load's snapshot shares values,
+        ;; so mutating a macro in place would survive the rollback.
+        (let ((clauses (and old (tl-macro-clauses old))))
+          (unless (cl-some (lambda (clause)
+                             (and (equal (tl-clause-params clause) params)
+                                  (equal (tl-clause-body clause) body)))
+                           clauses)
+            (setq clauses (append clauses
+                                  (list (tl-make-clause name params body)))))
+          (let ((macro (tl-make-macro name)))
+            (setf (tl-macro-clauses macro) clauses)
+            (puthash name macro (tl-env-macros env))))
+        name))
+     ((symbolp target)
+      (unless (caddr form)
+        (signal 'termlisp-eval-error
+                (list (format "macro %s requires an expansion expression" target))))
+      (let ((old (gethash target (tl-env-macros env)))
+            (termlisp--current-env env))
+        (when (and old (tl-macro-clauses old))
+          (tl--macro-conflict target "pattern clause"))
+        (let ((macro (tl-make-macro target)))
+          (setf (tl-macro-function macro)
+                (tl-run (caddr form) nil))
+          (puthash target macro (tl-env-macros env)))
+        target))
+     (t
+      (signal 'termlisp-eval-error
+              (list (format "Malformed macro definition: %S" form)))))))
+
+(defun tl-syntax-thunk (form)
+  "Return a forced thunk holding FORM, the syntax a macro parameter sees."
+  (let ((thunk (tl-make-thunk nil nil)))
+    (setf (tl-thunk-value thunk) form)
+    (setf (tl-thunk-forced-p thunk) t)
+    thunk))
+
+(defun tl-code-normalize (value)
+  "Force VALUE deeply enough to be code, leaving atoms and non-conses as they are.
+A macro builds its result from lazily evaluated pieces; expansion needs
+a concrete form, so constructor fields and other thunks are forced."
+  (let ((value (if (tl-thunk-p value) (tl-force value) value)))
+    (if (consp value)
+        (cons (tl-code-normalize (car value))
+              (tl-code-normalize (cdr value)))
+      value)))
+
+(defun tl-apply-macro (env form)
+  "Expand one macro call FORM in ENV.
+Return either a single form or a `tl-splice' of several forms."
+  (let* ((name (car form))
+         (macro (gethash name (tl-env-macros env))))
+    (unless (tl-macro-p macro)
+      (signal 'termlisp-eval-error
+              (list (format "No macro named %s" name))))
+    (let* ((termlisp--current-env env)
+           result)
+      (cond
+       ((tl-macro-clauses macro)
+        (let ((step (tl-apply-clauses
+                     (tl-macro-clauses macro)
+                     (mapcar #'tl-syntax-thunk (cdr form))
+                     (symbol-name name))))
+          (when (tl-partial-p step)
+            (signal 'termlisp-eval-error
+                    (list (format "macro %s: too few arguments" name))))
+          (when (nth 2 step)
+            (signal 'termlisp-eval-error
+                    (list (format "macro %s: too many arguments" name))))
+          (setq result (tl-run (nth 0 step) (nth 1 step)))))
+       ((tl-macro-function macro)
+        (let ((step (tl-apply-thunks
+                     (tl-macro-function macro)
+                     (list (tl-syntax-thunk (cdr form)))
+                     (symbol-name name))))
+          (when (tl-partial-p step)
+            (signal 'termlisp-eval-error
+                    (list (format "macro %s: expansion function needs the argument list"
+                                  name))))
+          (when (nth 2 step)
+            (signal 'termlisp-eval-error
+                    (list (format "macro %s: expansion function took too many arguments"
+                                  name))))
+          (setq result (tl-run (nth 0 step) (nth 1 step)))))
+       (t
+        (signal 'termlisp-eval-error
+                (list (format "Macro %s has no expansion" name)))))
+      (if (tl-splice-p result)
+          (tl-make-splice (mapcar #'tl-code-normalize (tl-splice-forms result)))
+        (tl-code-normalize result)))))
+
+(defun tl-expand-do-stmt (env stmt)
+  "Expand macros in one `do' statement STMT under ENV."
+  (if (and (consp stmt) (eq (cadr stmt) '<-))
+      (list (car stmt) '<- (tl-expand-expr env (caddr stmt)))
+    (tl-expand-expr env stmt)))
+
+(defun tl-expand-expr (env form)
+  "Expand macros in expression FORM under ENV.
+Quoted data, quotation forms and declarations are left alone; bindings
+are expanded where expressions stand, not where patterns do."
+  (cond
+   ((atom form) form)
+   ((memq (car form) '(quote quasiquote macro macroexpand macroexpand-1))
+    form)
+   ((and (symbolp (car form))
+         (gethash (car form) (tl-env-macros env)))
+    (tl-expand--with-depth
+     (car form)
+     (lambda ()
+       (let ((expanded (tl-apply-macro env form)))
+         (if (tl-splice-p expanded)
+             (let ((forms (tl-splice-forms expanded)))
+               (if (= (length forms) 1)
+                   (tl-expand-expr env (car forms))
+                 (signal 'termlisp-eval-error
+                         (list (format "macro %s expanded to %d forms where one is required"
+                                       (car form) (length forms))))))
+           (tl-expand-expr env expanded))))))
+   ((memq (car form) '(datatype datatype-extension class instance : reduce))
+    form)
+   ((eq (car form) 'define)
+    (cons 'define
+          (cons (cadr form)
+                (mapcar (lambda (body) (tl-expand-expr env body))
+                        (cddr form)))))
+   ((eq (car form) 'rewrite)
+    (cons 'rewrite
+          (cons (cadr form)
+                (mapcar (lambda (body) (tl-expand-expr env body))
+                        (cddr form)))))
+   ((eq (car form) 'lambda)
+    (cons 'lambda
+          (cons (cadr form)
+                (mapcar (lambda (body) (tl-expand-expr env body))
+                        (cddr form)))))
+   ((eq (car form) 'let)
+    (cond
+     ((tl-monad-let-p form)
+      ;; A malformed monadic let has to say so in its own words: mapping
+      ;; over what is not a binding list would report a host error
+      ;; instead of the language's.
+      (tl-monad-let-check-form form)
+      (cons 'let
+            (cons (cadr form)
+                  (cons (mapcar (lambda (binding)
+                                  (list (car binding)
+                                        (tl-expand-expr env (cadr binding))))
+                                (caddr form))
+                        (mapcar (lambda (body) (tl-expand-expr env body))
+                                (cdddr form))))))
+     ((listp (cadr form))
+      (cons 'let
+            (cons (mapcar (lambda (binding)
+                            (list (car binding)
+                                  (tl-expand-expr env (cadr binding))))
+                          (cadr form))
+                  (mapcar (lambda (body) (tl-expand-expr env body))
+                          (cddr form)))))
+     (t form)))
+   ((eq (car form) 'case)
+    ;; Patterns are not expressions, so only the scrutinee and the clause
+    ;; bodies are walked.  The result uses the uniform spelling even when
+    ;; the source wrote `of' or `=>'.
+    (let ((parsed (tl-case-clauses form)))
+      (cons 'case
+            (cons (tl-expand-expr env (car parsed))
+                  (mapcar (lambda (clause)
+                            (list (car clause)
+                                  (tl-expand-expr env (cadr clause))))
+                          (cdr parsed))))))
+   ((eq (car form) 'do)
+    (if (tl-do-has-dict-p form)
+        (cons 'do
+              (cons (cadr form)
+                    (mapcar (lambda (stmt) (tl-expand-do-stmt env stmt))
+                            (cddr form))))
+      (cons 'do (mapcar (lambda (stmt) (tl-expand-do-stmt env stmt))
+                        (cdr form)))))
+   (t (cons (tl-expand-expr env (car form))
+            (mapcar (lambda (form) (tl-expand-expr env form))
+                    (cdr form))))))
+
+(defun tl-expand--with-depth (name thunk)
+  "Call THUNK with macro-expansion depth one deeper, naming macro NAME.
+Refuse past `tl-expand-limit'.  The binding has to extend over the
+caller's expansion of the result, not just the macro call, which is why
+the depth lives here and every recursive expansion path goes through it."
+  (let ((tl-expand-depth (1+ tl-expand-depth)))
+    (when (> tl-expand-depth tl-expand-limit)
+      (signal 'termlisp-eval-error
+              (list (format "Macro expansion of %s exceeded %d levels"
+                            name tl-expand-limit))))
+    (funcall thunk)))
+
+(defun tl-expand-top (env form)
+  "Return the list of top-level forms FORM expands to under ENV.
+A `macro' definition is registered and expands to nothing; a macro call
+may expand to one form or to a `splice' of several."
+  (cond
+   ((and (consp form) (eq (car form) 'macro))
+    (tl-register-macro env form)
+    nil)
+   ((and (consp form)
+         (symbolp (car form))
+         (gethash (car form) (tl-env-macros env)))
+    (tl-expand--with-depth
+     (car form)
+     (lambda ()
+       (let ((expanded (tl-apply-macro env form)))
+         (if (tl-splice-p expanded)
+             (mapcan (lambda (one) (tl-expand-top env one))
+                     (tl-splice-forms expanded))
+           (tl-expand-top env expanded))))))
+   (t (list (tl-expand-expr env form)))))
+
+(defun tl-expand-forms (env forms)
+  "Expand macros in FORMS under ENV, registering definitions in order.
+Return the expanded top-level forms, with `macro' definitions consumed."
+  (let ((expanded nil))
+    (dolist (form forms)
+      (dolist (one (tl-expand-top env form))
+        (push one expanded)))
+    (nreverse expanded)))
+
+(defun tl-macroexpand-1 (env form)
+  "Expand FORM once if its head names a macro in ENV; otherwise return FORM.
+A splice result comes back as the list of its forms, so a caller can see
+that the expansion was multi-form."
+  (if (and (consp form)
+           (symbolp (car form))
+           (gethash (car form) (tl-env-macros env)))
+      (let ((expanded (tl-apply-macro env form)))
+        (if (tl-splice-p expanded)
+            (tl-splice-forms expanded)
+          expanded))
+    form))
+
+(defun tl-macroexpand (env form)
+  "Expand FORM at the top level under ENV until its head is not a macro."
+  (let ((current form)
+        (steps 0))
+    (while (and (consp current)
+                (symbolp (car current))
+                (gethash (car current) (tl-env-macros env)))
+      (setq steps (1+ steps))
+      (when (> steps tl-expand-limit)
+        (signal 'termlisp-eval-error
+                (list (format "Macro expansion of %s exceeded %d levels"
+                              (car current) tl-expand-limit))))
+      (setq current (tl-macroexpand-1 env current)))
+    current))
+
+;;; Quasiquotation -------------------------------------------------------
+
+(defun tl-quasiquote--splice-list (value)
+  "Return the elements of VALUE as a proper list, or signal.
+`unquote-splicing' needs a list of forms; lazily built constructor
+fields are forced so a macro may compute that list with ordinary code."
+  (let ((value (tl-force value))
+        (items nil))
+    (while (consp value)
+      (push (tl-force (car value)) items)
+      (setq value (tl-force (cdr value))))
+    (unless (null value)
+      (signal 'termlisp-eval-error
+              '("unquote-splicing expects a proper list")))
+    (nreverse items)))
+
+(defun tl-quasiquote (datum depth cenv)
+  "Expand DATUM at quasiquote DEPTH, evaluating unquotes in CENV.
+DEPTH is 1 at the outermost backquote; a nested backquote increments it
+and an unquote decrements it, so only an unquote at depth 1 runs."
+  (cond
+   ((not (consp datum)) datum)
+   ((and (eq (car datum) 'unquote) (null (cddr datum)))
+    (if (= depth 1)
+        (let ((value (tl-run (cadr datum) cenv)))
+          (if (tl-thunk-p value) (tl-force value) value))
+      (list 'unquote (tl-quasiquote (cadr datum) (1- depth) cenv))))
+   ((and (eq (car datum) 'quasiquote) (null (cddr datum)))
+    (list 'quasiquote (tl-quasiquote (cadr datum) (1+ depth) cenv)))
+   ((and (eq (car datum) 'unquote-splicing) (null (cddr datum)))
+    (if (= depth 1)
+        (signal 'termlisp-eval-error
+                '("unquote-splicing outside a list"))
+      (list 'unquote-splicing
+            (tl-quasiquote (cadr datum) (1- depth) cenv))))
+   (t
+    (let ((items datum)
+          (out nil))
+      (while (consp items)
+        (let ((item (car items)))
+          (if (and (= depth 1)
+                   (consp item)
+                   (eq (car item) 'unquote-splicing)
+                   (null (cddr item)))
+              (dolist (one (tl-quasiquote--splice-list
+                            (tl-run (cadr item) cenv)))
+                (push one out))
+            (push (tl-quasiquote item depth cenv) out)))
+        (setq items (cdr items)))
+      (if (null items)
+          (nreverse out)
+        ;; An improper tail is code too: preserve it rather than
+        ;; pretending every quasiquoted list is proper.
+        (nconc (nreverse out)
+               (tl-quasiquote items depth cenv)))))))
+
+
 ;;; do-notation ----------------------------------------------------------
 
 (defun tl-do-has-dict-p (form)
-  "Non-nil if FORM is `(do DICT STMT...)' (explicit monad operand)."
+  "Non-nil if FORM is `(do DICT STMT...)' (explicit monad operand).
+A dictionary is a symbol naming a `MonadDict' and must be followed by at
+least one statement.  Everything else is the first statement of a
+type-directed block, so `(do (Just 1))' and `(do Nothing)' are blocks of
+one bare action rather than a dictionary with no body."
   (let ((second (cadr form)))
-    (not (or (and (consp second) (eq (cadr second) '<-))
-             (and (consp second) (eq (car second) 'return))))))
+    (and second (symbolp second) (consp (cddr form)))))
+
+(defun tl-do--finish (stmts dict)
+  "Return the final computation of STMTS, or signal when there is none.
+DICT, when non-nil, selects `monad-return' over the class-method
+`return'.  A final `(return e)' keeps its spelling; any other final
+statement is itself a computation of the monad and stands as written."
+  (when (null stmts)
+    (signal 'termlisp-eval-error '("do requires at least one statement")))
+  (let ((last (car (last stmts))))
+    (when (and (consp last) (eq (cadr last) '<-))
+      (signal 'termlisp-eval-error '("do cannot end with a binding")))
+    (if (and (consp last) (eq (car last) 'return))
+        (if dict
+            (list 'monad-return dict (cadr last))
+          (list 'return (cadr last)))
+      last)))
 
 (defun tl-seq-begin (forms)
   "Fold FORMS into a single expression using the strict `seq' builtin.
@@ -242,7 +682,7 @@ effects.  A single form is returned unchanged."
       acc)))
 
 (defun tl-let-check-form (form)
-  "Signal unless FORM is a well-shaped `(let ((NAME EXPR)...) BODY...)'.
+  "Signal unless FORM is a well-shaped `(let ((PATTERN EXPR)...) BODY...)'.
 The evaluator reaches a `let' through `tl-desugar-let'; inference no
 longer does, because it hands the bindings to `tl-infer-ir-Let' instead
 of wrapping them in a lambda.  Both ask the same questions of the same
@@ -260,10 +700,12 @@ used to raise a termlisp error."
       (signal 'termlisp-eval-error '("let requires a body")))))
 
 (defun tl-desugar-let (form)
-  "Desugar FORM `(let ((NAME EXPR)...) BODY...)' into an inline-lambda application.
-Bindings are sequential, so each EXPR is evaluated in the enclosing scope and
-the names are bound together, matching Scheme's `let'.  The body is an
-implicit `begin', returning its last expression.
+  "Desugar FORM `(let ((PATTERN EXPR)...) BODY...)' into an
+inline-lambda application.  Each PATTERN is read exactly as a lambda
+parameter, so a binding can destructure the value its EXPR produced.
+Bindings are parallel: each EXPR is evaluated in the enclosing scope and
+the patterns are bound together, matching Scheme's `let'.  The body is
+an implicit `begin', returning its last expression.
 
 This is the *evaluator's* lowering.  Inference does not come this way:
 it keeps the bindings as bindings so that `tl-infer-ir-Let' can quantify
@@ -277,6 +719,51 @@ generalization at all."
     (cons (list 'lambda (nreverse names) (tl-seq-begin body))
           (nreverse exprs))))
 
+(defun tl-case-clauses (form)
+  "Return `(SCRUTINEE . CLAUSES)' for the case FORM.
+The surface spelling is
+
+  (case EXPR [of] (PATTERN BODY) ...)
+
+and each clause may also be written `(PATTERN => BODY)', the Idris2
+spelling.  The optional `of' is accepted for the same reason: it is the
+word that separates the scrutinee from the alternatives in Idris, and
+reading it costs nothing.  Every clause is returned in the uniform
+two-element shape `(PATTERN BODY)', so the evaluator, the checker and
+the elaborator can share one reading of the form."
+  (unless (and (consp form) (eq (car form) 'case))
+    (signal 'termlisp-eval-error (list (format "Not a case form: %S" form))))
+  (let* ((rest (cdr form))
+         (scrut (car rest))
+         (rest (cdr rest))
+         (rest (if (and (consp rest) (eq (car rest) 'of))
+                   (cdr rest)
+                 rest)))
+    (unless scrut
+      (signal 'termlisp-eval-error '("case requires a scrutinee")))
+    (unless rest
+      (signal 'termlisp-eval-error '("case requires at least one clause")))
+    (cons scrut
+          (mapcar
+           (lambda (clause)
+             (cond
+              ;; (PATTERN BODY)
+              ((and (consp clause)
+                    (consp (cdr clause))
+                    (null (cddr clause)))
+               clause)
+              ;; (PATTERN => BODY)
+              ((and (consp clause)
+                    (consp (cdr clause))
+                    (consp (cddr clause))
+                    (null (cdddr clause))
+                    (eq (cadr clause) '=>))
+               (list (car clause) (caddr clause)))
+              (t
+               (signal 'termlisp-eval-error
+                       (list (format "Malformed case clause: %S" clause))))))
+           rest))))
+
 (defun tl-desugar-list (form)
   "Desugar FORM `(list EXPR...)' into nested `Cons' applications.
 `(list)' becomes `Nil'.  Coalton's `make'/`make-list' expand the same way:
@@ -288,17 +775,122 @@ type."
     (dolist (x (reverse (cdr form)) acc)
       (setq acc (list 'Cons x acc)))))
 
+;;; Scheme-style variadic operators
+;;
+;; Lisp's arithmetic and boolean operators take any number of operands;
+;; the prelude and the primitives only need to spell the two-operand
+;; case because a curried language has no variadic arrow to give an
+;; n-ary function.  A call with more (or, where Scheme has an identity,
+;; fewer) operands is therefore rewritten into the nested two-operand
+;; calls inference and evaluation already understand, exactly as `list'
+;; is rewritten into `Cons' applications.  A two-operand call is left
+;; alone, so the rewrite terminates after one step.
+
+(defconst tl-nary-operators
+  '(+ * - / < <= > >= = min max gcd lcm and or append list-append
+    string-append)
+  "Operators whose calls are variadic in the Scheme sense.
+See `tl-nary-expansion'.")
+
+(defconst tl--nary-no-rewrite 'tl--nary-no-rewrite
+  "Sentinel returned by `tl-nary-expansion' when a form stands as written.")
+
+(defun tl-nary--fold (op args)
+  "Fold ARGS left-associatively with the binary operator OP."
+  (let ((acc (car args)))
+    (dolist (x (cdr args) acc)
+      (setq acc (list op acc x)))))
+
+(defun tl-nary--chain (op link args)
+  "Chain (OP A B), (OP B C), ... over ARGS, joining with LINK.
+Comparisons link through `and'; the boolean operators link through
+themselves so `or' keeps its short-circuit."
+  (if (null (cddr args))
+      (list op (car args) (cadr args))
+    (list link
+          (list op (car args) (cadr args))
+          (tl-nary--chain op link (cdr args)))))
+
+(defun tl-nary-expansion (form)
+  "Return FORM as nested two-operand calls, or `tl--nary-no-rewrite'.
+FORM is a call whose head is in `tl-nary-operators'.  A two-operand call
+is returned untouched; a longer one is folded (or chained through `and'
+for the comparisons), and a shorter one is padded with the operator's
+identity where Scheme defines one.  Arity errors are signalled here, so
+the checker and the evaluator give the same answer."
+  (if (not (and (consp form) (memq (car form) tl-nary-operators)))
+      tl--nary-no-rewrite
+    (let ((op (car form))
+          (args (cdr form))
+          (n (length (cdr form))))
+      (pcase op
+        ('+ (cond ((= n 0) 0)
+                  ((= n 1) (car args))
+                  ((= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '+ args))))
+        ('* (cond ((= n 0) 1)
+                  ((= n 1) (car args))
+                  ((= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '* args))))
+        ('- (cond ((= n 0)
+                   (signal 'termlisp-type-error
+                           '("- expects at least one argument")))
+                  ((<= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '- args))))
+        ('/ (cond ((= n 0)
+                   (signal 'termlisp-type-error
+                           '("/ expects at least one argument")))
+                  ((= n 1) (list '/ 1 (car args)))
+                  ((= n 2) tl--nary-no-rewrite)
+                  (t (tl-nary--fold '/ args))))
+        ((or '< '<= '> '>= '=)
+         (cond ((< n 2)
+                (signal 'termlisp-type-error
+                        (list (format "%s expects at least 2 arguments" op))))
+               ((= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--chain op 'and args))))
+        ((or 'min 'max)
+         (cond ((= n 0)
+                (signal 'termlisp-type-error
+                        (list (format "%s expects at least 1 argument" op))))
+               ((<= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--fold op args))))
+        ('gcd (cond ((= n 0) 0)
+                    ((= n 1) (car args))
+                    ((= n 2) tl--nary-no-rewrite)
+                    (t (tl-nary--fold 'gcd args))))
+        ('lcm (cond ((= n 0) 1)
+                    ((= n 1) (car args))
+                    ((= n 2) tl--nary-no-rewrite)
+                    (t (tl-nary--fold 'lcm args))))
+        ('and (cond ((= n 0) 'True)
+                    ((= n 1) (list 'and (car args) 'True))
+                    ((= n 2) tl--nary-no-rewrite)
+                    (t (tl-nary--chain 'and 'and args))))
+        ('or (cond ((= n 0) 'False)
+                   ((= n 1) (list 'or (car args) 'False))
+                   ((= n 2) tl--nary-no-rewrite)
+                   (t (tl-nary--chain 'or 'or args))))
+        ((or 'append 'list-append)
+         (cond ((= n 0) 'Nil)
+               ((= n 1) (car args))
+               ((= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--fold op args))))
+        ('string-append
+         (cond ((= n 0) "")
+               ((= n 1) (car args))
+               ((= n 2) tl--nary-no-rewrite)
+               (t (tl-nary--fold 'string-append args))))))))
+
 (defun tl-desugar-do-method (form)
   "Desugar `(do STMT...)' to `bind'/`return' class-method calls.
 The monad type is left to inference; the elaborator inserts the resolved
-instance dictionary at each method call site."
+instance dictionary at each method call site.  The block's last statement
+is its result -- `(return e)' or any other action -- and earlier
+statements are bound and discarded."
   (let* ((stmts (cdr form))
-         (last (car (last stmts)))
          (init (butlast stmts))
-         (acc nil))
-    (unless (and (consp last) (eq (car last) 'return))
-      (signal 'termlisp-eval-error '("do block must end with (return e)")))
-    (setq acc (list 'return (cadr last)))
+         (acc (tl-do--finish stmts nil)))
     (dolist (stmt (reverse init))
       (if (and (consp stmt) (eq (cadr stmt) '<-))
           (setq acc (list 'bind (caddr stmt) (list 'lambda (list (car stmt)) acc)))
@@ -309,19 +901,15 @@ instance dictionary at each method call site."
   "Desugar `(do ...)' into nested bind/return calls.
 With an explicit dictionary, `(do DICT STMT...)' becomes
 monad-bind/monad-return calls; without one, `(do STMT...)' becomes
-class-method `bind'/`return' calls for type-directed elaboration.  Each STMT
-is `(NAME <- EXPR)' or a bare monadic expression; the block must end with
-`(return EXPR)'.  The block is desugared here so it may appear as a top-level
-or nested `do' form (handled in `tl-eval-top' and `tl-run')."
+class-method `bind'/`return' calls for type-directed elaboration.  Each
+STMT is `(NAME <- EXPR)' or a bare monadic expression; the last statement
+is the block's result and need not be `(return EXPR)'.  The block is
+desugared here so it may appear as a top-level or nested `do' form."
   (if (tl-do-has-dict-p form)
       (let* ((dict (cadr form))
              (stmts (cddr form))
-             (last (car (last stmts)))
              (init (butlast stmts))
-             (acc nil))
-        (unless (and (consp last) (eq (car last) 'return))
-          (signal 'termlisp-eval-error '("do block must end with (return e)")))
-        (setq acc (list 'monad-return dict (cadr last)))
+             (acc (tl-do--finish stmts dict)))
         (dolist (stmt (reverse init))
           (if (and (consp stmt) (eq (cadr stmt) '<-))
               (setq acc (list 'monad-bind dict (caddr stmt)
@@ -331,20 +919,161 @@ or nested `do' form (handled in `tl-eval-top' and `tl-run')."
         acc)
     (tl-desugar-do-method form)))
 
+;;; Monadic let (Lux-style) ---------------------------------------------
+
+;; Lux's monadic `let' puts the monad first and the bindings after it:
+;;
+;;     (let MONAD ((PATTERN EXPR) ...) BODY)
+;;
+;; The ordinary `let' puts a binding list where the monad goes, so the
+;; shape is unambiguous: a symbol in that position is the monad.  The
+;; bindings are sequential -- each EXPR sits inside the continuation of
+;; the ones before it and sees their names -- and BODY is itself a
+;; computation in MONAD, as in Lux: the innermost continuation returns
+;; it unchanged, with no implicit `monad-return'.  `_' discards a
+;; binding, a pattern destructures the value the action produced, and
+;; several body forms are an implicit `seq' of the last over the
+;; earlier ones, matching the ordinary `let'.  A binding is expanded
+;; through `monad-fmap' and `monad-conjoint' rather than a primitive
+;; bind: `conjoint (fmap (lambda (PATTERN) rest) expr)' is exactly the
+;; `each'/`conjoint' decomposition Lux's own macro performs.
+
+(defun tl-monad-let-p (form)
+  "Non-nil if FORM spells the monadic `let', `(let MONAD BINDINGS BODY)'."
+  (and (consp form)
+       (eq (car form) 'let)
+       (cadr form)
+       (symbolp (cadr form))))
+
+(defun tl-monad-let-check-form (form)
+  "Signal unless FORM is a well-shaped monadic let.
+A binding's left-hand side is a pattern, just as a `lambda' or `define'
+parameter is: `(let MONAD (((Pair a b) ACTION)) BODY)' destructures the
+value the action produces.  As with a `do' binding, the pattern matches
+the *unwrapped* value -- `(Just x)' is not a useful pattern here because
+the continuation receives the `x', not the `Just x'."
+  (let ((bindings (caddr form))
+        (body (cdddr form)))
+    (unless (listp bindings)
+      (signal 'termlisp-eval-error
+              '("monadic let requires a binding list")))
+    (dolist (b bindings)
+      (unless (and (consp b)
+                   (consp (cdr b)) (null (cddr b)))
+        (signal 'termlisp-eval-error
+                (list (format "Invalid monadic let binding: %S" b)))))
+    (unless body
+      (signal 'termlisp-eval-error '("monadic let requires a body")))))
+
+(defun tl-desugar-monad-let (form)
+  "Desugar `(let MONAD ((PATTERN EXPR)...) BODY...)' into fmap/conjoint calls.
+Each EXPR is evaluated inside the continuations of the bindings before
+it, so a later expression can use an earlier name.  BODY is a
+computation in MONAD and is returned as written; only the bindings are
+rewritten.  A binding becomes `conjoint (fmap (lambda (PATTERN) BODY) EXPR)',
+which is the `each'/`conjoint' decomposition Lux's own `let' uses --
+join and map rather than a primitive bind.  PATTERN is read exactly as
+a `lambda' parameter, and matches the value EXPR produces."
+  (tl-monad-let-check-form form)
+  (let ((monad (cadr form))
+        (bindings (caddr form))
+        (acc (tl-seq-begin (cdddr form))))
+    (dolist (b (reverse bindings))
+      (setq acc (list 'monad-conjoint monad
+                      (list 'monad-fmap monad
+                            (list 'lambda (list (car b)) acc)
+                            (cadr b)))))
+    acc))
+
+;;; Monadic verbs that need more than one dictionary instantiation ------
+;;
+;; `monad-deferred', `monad-and' and `monad-when' each use the monad at
+;; two different value types -- the before/after actions, the two halves
+;; of a pair, the test and the action.  A dictionary value records its
+;; operations at one instantiation, so an ordinary function taking that
+;; value as a parameter cannot use it at both.  Written as syntax, each
+;; expansion repeats the dictionary symbol at every use, and a
+;; generalized dictionary (see `tl-syntactic-value-p') may be
+;; instantiated afresh at each occurrence -- the same elaboration
+;; strategy Coalton uses for a constrained call site.
+
+(defun tl-monad-verb-check (form arity)
+  "Signal unless FORM has ARITY arguments after its head."
+  (unless (= (length (cdr form)) arity)
+    (signal 'termlisp-eval-error
+            (list (format "%s takes %d argument%s"
+                          (car form) arity (if (= arity 1) "" "s"))))))
+
+(defun tl-desugar-monad-deferred (form)
+  "Expand `(monad-deferred MONAD BEFORE AFTER)' into a monadic `let'.
+BEFORE's value is kept and AFTER runs for its effect; the two may have
+different value types because each uses the dictionary separately."
+  (tl-monad-verb-check form 3)
+  (let ((monad (nth 1 form))
+        (before (nth 2 form))
+        (after (nth 3 form))
+        (it (gensym "deferred")))
+    (tl-desugar-monad-let
+     (list 'let monad
+           (list (list it before) (list '_ after))
+           (list 'monad-return monad it)))))
+
+(defun tl-desugar-monad-and (form)
+  "Expand `(monad-and MONAD THIS THAT)' into a monadic `let'.
+The two actions may have different value types; the result pairs them."
+  (tl-monad-verb-check form 3)
+  (let ((monad (nth 1 form))
+        (this (nth 2 form))
+        (that (nth 3 form))
+        (a (gensym "this"))
+        (b (gensym "that")))
+    (tl-desugar-monad-let
+     (list 'let monad
+           (list (list a this) (list b that))
+           (list 'monad-return monad (list 'Pair a b))))))
+
+(defun tl-desugar-monad-when (form)
+  "Expand `(monad-when MONAD TEST ACTION)' into a monadic `let'.
+TEST is bound and ACTION runs only when it is `True'.  The action's
+value is discarded and the result is `Unit' in MONAD, so the test and
+the action may have different value types."
+  (tl-monad-verb-check form 3)
+  (let ((monad (nth 1 form))
+        (test (nth 2 form))
+        (action (nth 3 form))
+        (b (gensym "test"))
+        (ignored (gensym "ignored")))
+    (tl-desugar-monad-let
+     (list 'let monad
+           (list (list b test))
+           (list 'if b
+                 (list 'monad-bind monad action
+                       (list 'lambda (list ignored)
+                             (list 'monad-return monad 'Unit)))
+                 (list 'monad-return monad 'Unit))))))
+
 (defun tl-reduce--term (term)
-  "Rewrite the `list' and `do' forms in TERM the way inference reads them.
-Both are forms inference expands before it types them -- `list' into
-constructor applications, `do' into its `bind'/`return' calls -- and a
-reduction whose type side sees one spelling while the graph is built
-from another would be answering about two different terms.  `let' and
-`lambda' are left alone: inference keeps `let' as a binding, and
-neither it nor a lambda is an application any rewrite rule of this
-environment speaks about, so they stand in the term as written."
+  "Rewrite the `list', `do' and monadic `let' forms in TERM.
+All three are forms inference expands before it types them -- `list'
+into constructor applications, `do' into its `bind'/`return' calls,
+and the monadic `let' into `monad-bind' calls -- and a reduction whose
+type side sees one spelling while the graph is built from another would
+be answering about two different terms.  An ordinary `let' and `lambda'
+are left alone: inference keeps `let' as a binding, and neither it nor
+a lambda is an application any rewrite rule of this environment speaks
+about, so they stand in the term as written."
   (cl-labels ((walk (x)
                 (cond
                  ((atom x) x)
                  ((eq (car x) 'list) (walk (tl-desugar-list x)))
                  ((eq (car x) 'do) (walk (tl-desugar-do x)))
+                 ((eq (car x) 'monad-deferred)
+                  (walk (tl-desugar-monad-deferred x)))
+                 ((eq (car x) 'monad-and)
+                  (walk (tl-desugar-monad-and x)))
+                 ((eq (car x) 'monad-when)
+                  (walk (tl-desugar-monad-when x)))
+                 ((tl-monad-let-p x) (walk (tl-desugar-monad-let x)))
                  (t (cons (walk (car x)) (walk (cdr x)))))))
     (walk term)))
 
@@ -417,9 +1146,20 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
            ((consp control)
             (let ((head (car control)) (args (cdr control)))
               (cond
+               ;; A rational or complex literal is a tower cons, which
+               ;; would otherwise look like an application of `frac' or
+               ;; `cplx'.  The reader produces exactly these shapes and
+               ;; no source can name the constructors, so they are
+               ;; self-evaluating; a quoted one is already the value.
+               ((and (fboundp 'tl-number-literal-p)
+                     (tl-number-literal-p control))
+                (setq value control mode 'ret))
                ((and (consp head) (eq (car head) 'lambda))
                 (let ((step (tl-apply-step
-                             (tl-make-closure (cadr head) (caddr head) cenv)
+                             (tl-make-closure
+                              (tl-compile-lambda-params
+                               (cadr head) termlisp--current-env)
+                              (caddr head) cenv)
                              args cenv "lambda")))
                   (if (tl-partial-p step)
                       (setq value step mode 'ret)
@@ -427,12 +1167,70 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                       (push (list 'apply (caddr step)) kont))
                     (setq control (car step) cenv (cadr step)))))
                ((eq head 'lambda)
-                (setq value (tl-make-closure (cadr control) (caddr control) cenv)
+                (setq value (tl-make-closure
+                             (tl-compile-lambda-params
+                              (cadr control) termlisp--current-env)
+                             (caddr control) cenv)
+                      mode 'ret))
+               ((eq head 'quote)
+                (unless (and (consp args) (null (cdr args)))
+                  (signal 'termlisp-eval-error
+                          '("quote takes exactly one argument")))
+                ;; Quoted data is already the code representation: the
+                ;; reader returned conses and atoms, and a macro
+                ;; consumes exactly that.  No evaluation happens here.
+                (setq value (car args) mode 'ret))
+               ((eq head 'quasiquote)
+                (unless (and (consp args) (null (cdr args)))
+                  (signal 'termlisp-eval-error
+                          '("quasiquote takes exactly one argument")))
+                (setq value (tl-quasiquote (car args) 1 cenv) mode 'ret))
+               ((eq head 'macroexpand-1)
+                (unless (and (consp args) (null (cdr args)))
+                  (signal 'termlisp-eval-error
+                          '("macroexpand-1 takes exactly one argument")))
+                (setq value (tl-macroexpand-1 termlisp--current-env (car args))
+                      mode 'ret))
+               ((eq head 'macroexpand)
+                (unless (and (consp args) (null (cdr args)))
+                  (signal 'termlisp-eval-error
+                          '("macroexpand takes exactly one argument")))
+                (setq value (tl-macroexpand termlisp--current-env (car args))
                       mode 'ret))
                ((eq head 'do)
                 (setq control (tl-desugar-do control)))
+               ((eq head 'monad-deferred)
+                (setq control (tl-desugar-monad-deferred control)))
+               ((eq head 'monad-and)
+                (setq control (tl-desugar-monad-and control)))
+               ((eq head 'monad-when)
+                (setq control (tl-desugar-monad-when control)))
                ((eq head 'let)
-                (setq control (tl-desugar-let control)))
+                (setq control (if (tl-monad-let-p control)
+                                  (tl-desugar-monad-let control)
+                                (tl-desugar-let control))))
+               ((eq head 'case)
+                (let* ((parsed (tl-case-clauses control))
+                       (scrutinee (car parsed))
+                       (clauses
+                        (mapcar
+                         (lambda (clause)
+                           (tl-make-clause
+                            'case
+                            (tl-compile-lambda-params
+                             (list (car clause)) termlisp--current-env)
+                            (cadr clause)))
+                         (cdr parsed)))
+                       (step (tl-apply-clauses
+                              clauses
+                              (list (tl-make-thunk scrutinee cenv))
+                              "case")))
+                  ;; A case body sees the clause's bindings and the
+                  ;; enclosing function's locals; the latter is what
+                  ;; distinguishes it from a top-level function body,
+                  ;; whose environment is only its parameters.
+                  (setq control (car step)
+                        cenv (append (cadr step) cenv))))
                ((eq head 'list)
                 (setq control (tl-desugar-list control)))
                ((eq head 'reduce)
@@ -441,6 +1239,13 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                           '("reduce takes exactly one term")))
                 (setq value (tl-reduce-term (car args) termlisp--current-env)
                       mode 'ret))
+               ;; A locally bound name shadows the operator: only a call
+               ;; that would reach the prelude/builtin is expanded.
+               ((and (symbolp head)
+                     (not (assq head cenv))
+                     (not (eq (tl-nary-expansion control)
+                              tl--nary-no-rewrite)))
+                (setq control (tl-nary-expansion control)))
                ((symbolp head)
                 (let ((cell (assq head cenv))
                       (global (assq head (tl-env-globals termlisp--current-env)))
@@ -589,10 +1394,7 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
   (let ((target (cadr form)))
     (if (consp target)
         (let* ((name (car target))
-               (params (mapcar (lambda (p)
-                                 (tl-pattern-parse
-                                  p (lambda (s) (gethash s (tl-env-constructors env)))))
-                               (cdr target)))
+               (params (tl-compile-lambda-params (cdr target) env))
                (clause (tl-make-clause name params (caddr form))))
           (puthash name
                    (append (gethash name (tl-env-functions env)) (list clause))
@@ -696,10 +1498,7 @@ forward-name registration and signature checking included."
                   (gethash name (tl-env-clauses env)))
         (signal 'termlisp-type-error
                 (list (format "rewrite of %s: no such function to extend" name))))
-      (let* ((params (mapcar (lambda (p)
-                               (tl-pattern-parse
-                                p (lambda (s) (gethash s (tl-env-constructors env)))))
-                             (cdr target)))
+      (let* ((params (tl-compile-lambda-params (cdr target) env))
              ;; The rule a single clause is: NAME applied to the pattern,
              ;; rewriting to the body.  `tl-nbe--make-rule' returns nil
              ;; for a clause the type layer could never choose -- guard,
@@ -818,25 +1617,26 @@ constructor argument types are parsed and their schemes registered."
    ((and (consp form) (eq (car form) 'datatype-extension))
     (tl-eval-datatype-extension env form))
    ((and (consp form) (eq (car form) ':)) nil)
-   ((and (consp form) (eq (car form) 'do)) (tl-run (tl-desugar-do form) nil))
+   ;; A `macro' form is consumed by expansion before evaluation.  If one
+   ;; reaches here anyway -- a caller bypassed the expander -- the only
+   ;; honest answer is that it declares syntax and produces no value.
+   ((and (consp form) (eq (car form) 'macro)) nil)
    (t (tl-run form nil))))
 
-(defun termlisp-eval-form (form &optional env)
-  "Evaluate a single already-read term-lisp FORM in ENV.
-Handles top-level `do' desugaring like `termlisp-eval', and honors the
-`:type-check' and `:elaborate' options of ENV."
-  (let* ((env (or env (termlisp-make-env)))
-         (termlisp--current-env env)
+(defun termlisp--eval-form-1 (form env)
+  "Evaluate one already-expanded top-level FORM in ENV.
+Honors the `:type-check' and `:elaborate' options of ENV.  `do' blocks
+are desugared by the checker and elaborator at every depth, and by the
+evaluator when no checker runs; the special case for a top-level `do'
+is therefore not needed."
+  (let* ((termlisp--current-env env)
          ;; Type-level reduction runs against this env, so that a
          ;; signature's `plus n m' can unfold while its type is being
          ;; compared with another.  Left unbound, unification is purely
          ;; structural -- which is exactly what ordinary Hindley-Milner
          ;; checking, with nothing to unfold, wants.
          (tl-nbe-reduce-env env)
-         (tl-infer-holes nil)
-         (form (if (and (consp form) (eq (car form) 'do))
-                   (tl-desugar-do form)
-                 form)))
+         (tl-infer-holes nil))
     (if (tl-env-option env :elaborate)
         (setq form (tl-elaborate-form env form))
       (when (and (tl-env-option env :type-check)
@@ -853,12 +1653,26 @@ Handles top-level `do' desugaring like `termlisp-eval', and honors the
       (signal 'termlisp-hole (list (tl-goal-lines tl-infer-holes))))
     (tl-eval-top env form)))
 
+(defun termlisp-eval-form (form &optional env)
+  "Evaluate a single already-read term-lisp FORM in ENV.
+Macros are expanded first, so a form may be a macro call or a `macro'
+definition; expansion of a call can produce several top-level forms, all
+of which run.  A `macro' definition installs syntax and returns nil."
+  (let* ((env (or env (termlisp-make-env)))
+         (forms (tl-expand-forms env (list form)))
+         (result nil))
+    (dolist (one forms result)
+      (setq result (termlisp--eval-form-1 one env)))))
+
 (defun termlisp--eval-forms (forms env)
   "Evaluate FORMS in ENV as one batch and return the last value.
 A name declared by a later form in FORMS is knowable while an earlier
 one is checked, and forward references are linked once the whole batch
-has run.  ENV defaults to a fresh environment."
+has run.  Macros are expanded first, in order, so a later form may use a
+macro an earlier one defined and a macro may produce definitions that
+belong to the batch."
   (let* ((env (or env (termlisp-make-env)))
+         (forms (tl-expand-forms env forms))
          ;; One input is one unit: a name declared by a later form is
          ;; knowable here even though it is not yet in ENV.
          (tl-infer-forward-names (termlisp-collect-forward-names forms))
@@ -869,7 +1683,7 @@ has run.  ENV defaults to a fresh environment."
                                      (make-hash-table :test #'eq)))
          (result nil))
     (prog1 (dolist (form forms result)
-             (setq result (termlisp-eval-form form env)))
+             (setq result (termlisp--eval-form-1 form env)))
       ;; The whole batch is one unit, so every definition it declares
       ;; is now in ENV and the references made to a forward name before
       ;; its definition arrived can be told what it really was.
@@ -878,12 +1692,11 @@ has run.  ENV defaults to a fresh environment."
 (defun termlisp-eval (string &optional env)
   "Parse and evaluate STRING in ENV (creating a fresh env if nil).
 
-A top-level `do' is desugared before inference/elaboration so that a
-type-directed `(do ...)' exposes its `bind'/`return' class-method calls to
-the elaborator.  A `do' nested inside a larger expression is instead
-desugared at evaluation time by `tl-run' and is therefore not elaborated:
-nested type-directed `do' (without an explicit monad operand) remains a
-known limitation."
+`do' blocks at any depth are desugared before elaboration, so a
+type-directed `(do ...)' exposes its `bind'/`return' class-method calls
+to the elaborator wherever it appears.  A type-directed block still needs
+`:elaborate' (rather than `:type-check' alone) to run, because that is
+what inserts its dictionaries; an explicit `(do DICT ...)' does not."
   (termlisp--eval-forms (termlisp-parse string) env))
 
 (defun termlisp-eval-submission (string &optional env)
@@ -909,92 +1722,6 @@ top-level forms.  A form the checker leaves with holes signals
       ;; user has not typed yet, so the queue is dropped instead -- the
       ;; same half-written state `tl-run-post-batch' refuses to report.
       (setq tl-coverage-announcements nil))))
-
-(defun termlisp--ensure-magic-string (file)
-  "Ensure FILE begins with `termlisp--magic-string', inserting it if absent.
-Writes the file back only when the magic string is missing."
-  (when (and (file-readable-p file) (file-writable-p file))
-    (with-temp-buffer
-      (insert-file-contents file)
-      (goto-char (point-min))
-      (unless (looking-at-p (regexp-quote termlisp--magic-string))
-        (goto-char (point-min))
-        (insert termlisp--magic-string "\n")
-        (write-region (point-min) (point-max) file nil 'silent)))))
-
-(defun termlisp-eval-file (file &optional env)
-  "Evaluate the contents of FILE in ENV."
-  (termlisp--ensure-magic-string file)
-  (termlisp-eval (with-temp-buffer
-                   (insert-file-contents file)
-                   (buffer-string))
-                 env))
-
-(defun termlisp-load (file &optional env)
-  "Load a `.tls' FILE into ENV (or a fresh env), ensuring its magic string.
-Returns ENV.  The load is a transaction (`termlisp--load-invoke'):
-success journals FILE so `remove' can undo it, and a failure restores
-the environment and installs nothing."
-  (termlisp--ensure-magic-string file)
-  (let ((env (or env (termlisp-make-env))))
-    (termlisp--load-invoke
-     env file
-     (lambda ()
-       (let ((termlisp--load-env env)
-             ;; The whole file is one unit, so a `define' may mention a
-             ;; name a later `define' declares.
-             (tl-infer-forward-names (termlisp-collect-file-forward-names file))
-             (tl-infer-forward-vars (or tl-infer-forward-vars
-                                        (make-hash-table :test #'eq)))
-             (tl-infer-forward-order nil)
-             (tl-infer-forward-regen (or tl-infer-forward-regen
-                                         (make-hash-table :test #'eq))))
-         (load (expand-file-name file) nil t)
-         ;; The file is one batch, so a use made of a forward name before
-         ;; its definition was read can now be told what it really was.
-         (tl-forward--link)
-         ;; A file is one batch, so this is the first moment every
-         ;; definition in it has all of its clauses and a coverage
-         ;; check can mean anything.
-         (tl-run-post-batch))))
-    env))
-
-(defconst termlisp--directory
-  (file-name-directory (or load-file-name buffer-file-name))
-  "Directory containing the termlisp sources.")
-
-(defun termlisp-load-prelude (&optional env)
-  "Load the bundled prelude into ENV (or a fresh env) and return it.
-Loading goes through `load', so `termlisp-load' must be required for the
-`datatype'/`define'/`class'/`instance' macros to be defined.  The load
-is a transaction (`termlisp--load-invoke'): success journals the
-prelude like any other library, so `remove' can undo it too, and a
-failure installs nothing."
-  (let ((env (or env (termlisp-make-env)))
-        (file (expand-file-name "termlisp-prelude.tls" termlisp--directory)))
-    (termlisp--ensure-magic-string file)
-    (termlisp--load-invoke
-     env file
-     (lambda ()
-       ;; The prelude is a fixed library whose partial functions are
-       ;; deliberate -- `head' and `tail' match only `Cons', and `if' is
-       ;; written clause by clause -- so announcing into the throwaway
-       ;; queue `termlisp--load-invoke' binds drops them instead of
-       ;; reporting them.  Nothing here flushes.
-       (let ((termlisp--load-env env)
-             (tl-infer-forward-names (termlisp-collect-file-forward-names file))
-             (tl-infer-forward-vars (or tl-infer-forward-vars
-                                        (make-hash-table :test #'eq)))
-             (tl-infer-forward-order nil)
-             (tl-infer-forward-regen (or tl-infer-forward-regen
-                                         (make-hash-table :test #'eq))))
-         (load file nil t)
-         ;; The file is one batch: a use made of a forward name before
-         ;; its definition was read can now be told what it really was.
-         ;; The prelude has such uses -- the State functions -- and the
-         ;; schemes they came out with depend on this.
-         (tl-forward--link))))
-    env))
 
 ;;; load and remove ------------------------------------------------------
 ;; A termlisp program reaches its libraries through the `load' builtin:
@@ -1024,10 +1751,10 @@ failure installs nothing."
 ;; returns to the first load's state, and a file loaded inside
 ;; another load comes out with that load rather than on its own.
 ;;
-;; The file is read with the termlisp reader rather than through the
-;; elisp `load' macros `termlisp-load' defines, so a `.tls' file is one
-;; artifact whichever side loads it and a host that never required that
-;; file can still load libraries.
+;; The file is read with the termlisp reader and its macros are expanded
+;; before evaluation, so a `.tls' file is one artifact whether a program
+;; loads it through the builtin or a host calls `termlisp-load': neither
+;; route involves the Emacs Lisp reader or a host macro.
 ;;
 ;; A library also has a name.  `provide' stamps a feature onto the
 ;; record of the load it runs inside, and `require' reads those stamps:
@@ -1087,7 +1814,8 @@ answers from them and the REPL banner prefers them to FILE."
     (tl-env-class-env . identity)
     (tl-env-instance-env . identity)
     (tl-env-method-env . identity)
-    (tl-env-clauses . identity))
+    (tl-env-clauses . identity)
+    (tl-env-macros . identity))
   "The env tables a load can write, paired with the copier for their values.
 `copy-sequence' earns its place in one row: `tl-eval-datatype-extension'
 extends a datatype with `plist-put', which overwrites the value cell
@@ -1289,6 +2017,62 @@ no-op."
       (termlisp--env-restore env (tl-load-record-snapshot record)))
     'Unit))
 
+(defun termlisp--read-tls-forms (file)
+  "Read FILE's top-level forms, naming FILE in a parse error."
+  (condition-case e
+      (termlisp-parse-file file)
+    (termlisp-parse-error
+     (signal 'termlisp-parse-error
+             (list (format "%s: %s" file (cadr e)))))))
+
+(defun termlisp--load-forms (file env forms &optional feature check-coverage)
+  "Load FORMS, read from FILE, into ENV as one transaction.
+FILE is only the name recorded in the journal and used in messages.
+Macros are expanded first, in order, so the file may define and use its
+own syntax; the expanded forms then receive the same forward-name
+machinery and coverage treatment a submission does.  CHECK-COVERAGE, nil
+only for the bundled prelude, decides whether the file's coverage queue
+is flushed at the end.  FEATURE, when non-nil, must be provided by the
+time the load would journal, which is what `require' verifies.  The
+transaction itself is `termlisp--load-invoke': success journals FILE for
+`remove', failure restores the environment and installs nothing."
+  (termlisp--load-invoke
+   env file
+   (lambda ()
+     (let* ((forms (tl-expand-forms env forms))
+            (tl-infer-forward-names (termlisp-collect-forward-names forms))
+            (tl-infer-forward-vars (or tl-infer-forward-vars
+                                       (make-hash-table :test #'eq)))
+            (tl-infer-forward-order nil)
+            (tl-infer-forward-regen (or tl-infer-forward-regen
+                                        (make-hash-table :test #'eq))))
+       (dolist (form forms)
+         (termlisp--eval-form-1 form env))
+       ;; The file is one batch, so this is the first moment every
+       ;; definition in it has all of its clauses.
+       (tl-forward--link)
+       (when check-coverage
+         (tl-run-post-batch))
+       (when feature
+         (unless (termlisp--find-feature
+                  (list (car (last termlisp--open-loads))) feature nil)
+           (signal 'termlisp-eval-error
+                   (list (format "require: %s loaded without providing %s"
+                                 file feature))))))))
+  'Unit)
+
+(defun termlisp--load-file (file env &optional feature check-coverage)
+  "Load the `.tls' FILE into ENV, answering `Unit'.
+A missing or unreadable file is refused before any form is evaluated.
+The file is read with `termlisp-parse-file' and only read: nothing
+writes it back.  FEATURE and CHECK-COVERAGE are passed to
+`termlisp--load-forms'."
+  (unless (file-readable-p file)
+    (signal 'termlisp-eval-error
+            (list (format "load: cannot read %s" file))))
+  (termlisp--load-forms file env (termlisp--read-tls-forms file)
+                        feature check-coverage))
+
 (defun termlisp--load-tls-file (file env &optional feature)
   "Load the `.tls' FILE into ENV as one batch, answering `Unit'.
 FILE's forms run through `termlisp-eval-form', so ENV's `:type-check'
@@ -1307,41 +2091,11 @@ must leave that feature provided -- by FILE itself or by a file FILE
 pulled in -- and the check runs before the record is journalled, so a
 file that never provides it fails the transaction like any other
 failure; `require' is the caller that passes FEATURE.  A parse error
-is re-signalling naming FILE, an unreadable file is refused before any
+is re-signalled naming FILE, an unreadable file is refused before any
 form is evaluated, and the file itself is only read, never rewritten --
 the `.tls' magic string is an editor convention the reader skips as a
 comment."
-  (unless (file-readable-p file)
-    (signal 'termlisp-eval-error
-            (list (format "load: cannot read %s" file))))
-  (let ((forms
-         (condition-case e
-             (termlisp-parse-file file)
-           (termlisp-parse-error
-            (signal 'termlisp-parse-error
-                    (list (format "%s: %s" file (cadr e))))))))
-    (termlisp--load-invoke
-     env file
-     (lambda ()
-       (let ((tl-infer-forward-names (termlisp-collect-forward-names forms))
-             (tl-infer-forward-vars (or tl-infer-forward-vars
-                                        (make-hash-table :test #'eq)))
-             (tl-infer-forward-order nil)
-             (tl-infer-forward-regen (or tl-infer-forward-regen
-                                         (make-hash-table :test #'eq))))
-         (dolist (form forms)
-           (termlisp-eval-form form env))
-         ;; The file is one batch, so this is the first moment every
-         ;; definition in it has all of its clauses.
-         (tl-forward--link)
-         (tl-run-post-batch)
-         (when feature
-           (unless (termlisp--find-feature
-                    (list (car (last termlisp--open-loads))) feature nil)
-             (signal 'termlisp-eval-error
-                     (list (format "require: %s loaded without providing %s"
-                                   file feature)))))))))
-  'Unit)
+  (termlisp--load-file file env feature t))
 
 (defvar termlisp--requiring nil
   "Features `require' is loading right now, most recent first.
@@ -1441,6 +2195,134 @@ file has stamped the feature, its own require is the satisfied kind."
         (signal 'termlisp-type-error
                 (list (format "require expects a String, got %S" name))))
       (termlisp--require-library name termlisp--current-env))))
+
+;;; Code-manipulation builtins -------------------------------------------
+;;
+;; Macros run term-lisp code over term-lisp data, so the operations they
+;; need on syntax are ordinary value operations.  The code list is a
+;; proper Lisp list -- not the `List' constructor -- because that is what
+;; the reader returns and what a macro hands back to the expander.
+
+(defvar tl-gensym-counter 0
+  "Counter behind `gensym'.
+A gensym is uninterned, so two expansions can never collide through the
+reader's symbol table.")
+
+(defun tl--code-one (args name)
+  "Signal unless ARGS holds exactly one value; return it.
+NAME is the builtin's name, used in the message."
+  (unless (= (length args) 1)
+    (signal 'termlisp-type-error
+            (list (format "%s expects 1 argument, got %d"
+                          name (length args)))))
+  (car args))
+
+(defun tl--code-list (value name)
+  "Signal unless VALUE is a proper list; return it.
+NAME is the builtin's name, used in the message."
+  (let ((rest value))
+    (while (consp rest)
+      (setq rest (cdr rest)))
+    (unless (null rest)
+      (signal 'termlisp-type-error
+              (list (format "%s expects a proper list, got %S" name value))))
+    value))
+
+(tl-register-builtin 'splice
+  (lambda (args)
+    (tl-make-splice args)))
+
+(tl-register-builtin 'code-list
+  (lambda (args) (copy-sequence args)))
+
+(tl-register-builtin 'code-null?
+  (lambda (args) (tl-bool (null (tl--code-one args 'code-null?)))))
+
+(tl-register-builtin 'code-head
+  (lambda (args)
+    (let ((value (tl--code-one args 'code-head)))
+      (if (consp value)
+          (car value)
+        (signal 'termlisp-type-error
+                (list (format "code-head expects a non-empty list, got %S"
+                              value)))))))
+
+(tl-register-builtin 'code-tail
+  (lambda (args)
+    (let ((value (tl--code-one args 'code-tail)))
+      (if (consp value)
+          (cdr value)
+        (signal 'termlisp-type-error
+                (list (format "code-tail expects a non-empty list, got %S"
+                              value)))))))
+
+(tl-register-builtin 'code-cons
+  (lambda (args)
+    (unless (= (length args) 2)
+      (signal 'termlisp-type-error
+              (list (format "code-cons expects 2 arguments, got %d"
+                            (length args)))))
+    (cons (nth 0 args) (nth 1 args))))
+
+(tl-register-builtin 'code-length
+  (lambda (args)
+    (length (tl--code-list (tl--code-one args 'code-length) 'code-length))))
+
+(tl-register-builtin 'code-append
+  (lambda (args)
+    (apply #'append
+           (mapcar (lambda (value)
+                     (tl--code-list value 'code-append))
+                   args))))
+
+(tl-register-builtin 'code-reverse
+  (lambda (args)
+    (reverse (tl--code-list (tl--code-one args 'code-reverse)
+                            'code-reverse))))
+
+(tl-register-builtin 'symbol?
+  (lambda (args) (tl-bool (symbolp (tl--code-one args 'symbol?)))))
+
+(tl-register-builtin 'string?
+  (lambda (args) (tl-bool (stringp (tl--code-one args 'string?)))))
+
+(tl-register-builtin 'number?
+  ;; `number?' is both a code predicate (a reader literal) and the R6RS
+  ;; predicate over the whole tower; the tower values cannot appear as
+  ;; code before a macro runs, so the wider test is safe here too.
+  (lambda (args)
+    (let ((x (tl--code-one args 'number?)))
+      (tl-bool (if (fboundp 'tl-num-number-p)
+                   (tl-num-number-p x)
+                 (numberp x))))))
+
+(tl-register-builtin 'symbol->string
+  (lambda (args)
+    (let ((value (tl--code-one args 'symbol->string)))
+      (unless (symbolp value)
+        (signal 'termlisp-type-error
+                (list (format "symbol->string expects a symbol, got %S"
+                              value))))
+      (symbol-name value))))
+
+(tl-register-builtin 'string->symbol
+  (lambda (args)
+    (let ((value (tl--code-one args 'string->symbol)))
+      (unless (stringp value)
+        (signal 'termlisp-type-error
+                (list (format "string->symbol expects a String, got %S"
+                              value))))
+      (intern value))))
+
+(tl-register-builtin 'gensym
+  (lambda (args)
+    (when (> (length args) 1)
+      (signal 'termlisp-type-error
+              (list (format "gensym expects 0 or 1 argument, got %d"
+                            (length args)))))
+    (let ((prefix (if args (format "%s" (car args)) "g")))
+      (setq tl-gensym-counter (1+ tl-gensym-counter))
+      (make-symbol (format "%s%d" prefix tl-gensym-counter)))))
 
 (provide 'termlisp-eval)
 ;;; termlisp-eval.el ends here
