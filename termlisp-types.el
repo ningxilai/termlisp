@@ -35,6 +35,10 @@
 (require 'termlisp-graph-unify)
 (require 'termlisp-free-vars)
 (require 'termlisp-reader)
+;; Parameter lists are read here exactly as the evaluator reads them:
+;; `tl-params-normalize' turns a dotted tail into the canonical `:rest'
+;; marker before a lambda or `define' is inferred.
+(require 'termlisp-pattern)
 
 (declare-function tl-eval-datatype "termlisp-eval" (env form))
 (declare-function tl-eval-datatype-extension "termlisp-eval" (env form))
@@ -146,6 +150,35 @@ default is what makes the variable generalizable by every enclosing
 (defun tl-tarrow (a b)
   "Return the function type from A to B."
   (tl-tcon '-> (list a b)))
+
+(defun tl-tvariadic (fixed rest result)
+  "Return the type of a function taking FIXED, then any REST elements.
+FIXED is the list of the arguments that must be supplied, REST the type
+of each further argument, and RESULT the type of the call.  A distinct
+head, rather than an arrow ending in a `List', is what lets a call site
+tell a collected tail from an ordinary final `List' argument -- and from
+a function that merely *returns* a function."
+  (tl-tcon '->* (append fixed (list rest result))))
+
+(defun tl-tvariadic-p (ty)
+  "Non-nil when TY is a `->*' variadic function type."
+  (and (tl-tcon-p ty)
+       (eq (tl-tcon-name ty) '->*)
+       (>= (length (tl-tcon-args ty)) 2)))
+
+(defun tl-tvariadic-fixed (ty)
+  "The fixed argument types of variadic type TY."
+  (butlast (tl-tcon-args ty) 2))
+
+(defun tl-tvariadic-rest (ty)
+  "The element type collected by variadic type TY."
+  (let ((args (tl-tcon-args ty)))
+    (nth (- (length args) 2) args)))
+
+(defun tl-tvariadic-result (ty)
+  "The result type of variadic type TY."
+  (car (last (tl-tcon-args ty))))
+
 (defun tl-tint ()
   "Return the type of integers."
   (tl-tcon 'Int nil))
@@ -196,6 +229,9 @@ with an `!N' back-reference, so the result is always finite."
                            (= (length (tl-tcon-args node)) 2))
                       (let ((a (tl-tcon-args node)))
                         (list 'lambda (list (go (nth 0 a))) (go (nth 1 a)))))
+                     ((and (tl-tcon-p node) (eq (tl-node-head node) '->*)
+                           (>= (length (tl-tcon-args node)) 2))
+                      (cons '->* (mapcar #'go (tl-tcon-args node))))
                      ((tl-tcon-p node)
                       (let ((head (tl-type-deref (tl-tcon-name node))))
                         (if (gethash node names)
@@ -1478,17 +1514,25 @@ parameter's shape introduces its variables at the types the shape
 forces.  A lambda is a function body, so it opens a generalization
 scope: the parameters introduced here are generalizable by a `let' in
 the body, and by nothing further out."
-  (let* ((tl-current-level (1+ tl-current-level))
-         (ptypes (mapcar (lambda (_) (tl-fresh-tvar)) params))
+  (let* ((split (tl-params-split params))
+         (fixed (car split))
+         (rest (cdr split))
+         (tl-current-level (1+ tl-current-level))
+         (ptypes (mapcar (lambda (_) (tl-fresh-tvar)) fixed))
+         (rest-type (and rest (tl-fresh-tvar)))
          (bindings nil)
          (binds nil))
-    (let ((ps params) (pts ptypes))
+    (let ((ps fixed) (pts ptypes))
       (while ps
         (let ((r (tl-infer-pattern (tl-zonk-env env bindings)
                                    (car ps) (car pts))))
           (setq binds (append (car r) binds)
                 bindings (tl-compose-bindings bindings (cdr r))
                 ps (cdr ps) pts (cdr pts)))))
+    (when rest
+      ;; The body sees what was collected as an ordinary homogeneous
+      ;; List; the function's own type records where the tail is.
+      (push (cons rest (tl-tcon 'List (list rest-type))) binds))
     (let* ((binds-z (mapcar (lambda (cell)
                               (cons (car cell)
                                     (tl-apply-bindings (cdr cell) bindings)))
@@ -1496,11 +1540,16 @@ the body, and by nothing further out."
            (env2 (tl-tenv-extend env binds-z))
            (r (tl-infer (tl-zonk-env env2 bindings) body))
            (bindings (tl-compose-bindings bindings (cdr r)))
-           (ty (tl-apply-bindings (car r) bindings)))
-      (dolist (pt (reverse (mapcar (lambda (p)
-                                     (tl-apply-bindings p bindings))
-                                   ptypes)))
-        (setq ty (tl-tarrow pt ty)))
+           (ty (tl-apply-bindings (car r) bindings))
+           (domain-types (mapcar (lambda (p)
+                                   (tl-apply-bindings p bindings))
+                                 ptypes)))
+      (if rest
+          (setq ty (tl-tvariadic domain-types
+                                 (tl-apply-bindings rest-type bindings)
+                                 ty))
+        (dolist (pt (reverse domain-types))
+          (setq ty (tl-tarrow pt ty))))
       (cons ty bindings))))
 
 (defun tl-infer-case (env expr)
@@ -1640,6 +1689,46 @@ left to consume."
                                               (or term (tl-fresh-tvar)))))))
     ftype))
 
+(defun tl--rest-type-p (ty)
+  "Non-nil when TY is the surface variadic tail marker `(Rest r)'."
+  (and (tl-tcon-p ty)
+       (eq (tl-tcon-name ty) 'Rest)
+       (= (length (tl-tcon-args ty)) 1)))
+
+(defun tl-type-variadic-normalize (ty)
+  "Rewrite an arrow chain ending in a `(Rest r)' domain as `->*'.
+A signature may spell a variadic function as
+`a -> b -> (Rest r) -> c', which reads naturally but would leave the
+collected tail looking like an ordinary final argument.  Turning it into
+`(->* a b r c)' is what makes application know where the tail begins.
+Dependent binders keep their `Pi', but the chain in the codomain is
+normalised too, so a signature that still has to pass an explicit index
+does not hide the tail."
+  (cond
+   ((and (tl-tcon-p ty)
+         (eq (tl-tcon-name ty) '->)
+         (= (length (tl-tcon-args ty)) 2))
+    (let* ((args (tl-tcon-args ty))
+           (dom (car args))
+           (cod (cadr args)))
+      (if (tl--rest-type-p dom)
+          (tl-tvariadic nil (car (tl-tcon-args dom)) cod)
+        (let ((cod-was-variadic (tl-tvariadic-p cod))
+              (cod (tl-type-variadic-normalize cod)))
+          (if (and (not cod-was-variadic) (tl-tvariadic-p cod))
+              (tl-tvariadic (cons dom (tl-tvariadic-fixed cod))
+                            (tl-tvariadic-rest cod)
+                            (tl-tvariadic-result cod))
+            (tl-tarrow dom cod))))))
+   ((and (tl-tcon-p ty)
+         (eq (tl-tcon-name ty) 'Pi)
+         (= (length (tl-tcon-args ty)) 3))
+    (let ((args (tl-tcon-args ty)))
+      (tl-tcon 'Pi (list (nth 0 args)
+                         (nth 1 args)
+                         (tl-type-variadic-normalize (nth 2 args))))))
+   (t ty)))
+
 (defun tl-infer-application (env expr)
   "Infer a function application EXPR = (F A1 ... AN)."
   (let* ((head (car expr))
@@ -1676,23 +1765,78 @@ left to consume."
               (t (tl-infer env head))))
          (ftype (car rh))
          (bindings (cdr rh)))
-    (dolist (arg args)
-      (let* ((ra (tl-infer (tl-zonk-env env bindings) arg))
-             (aty (car ra))
-             (res (tl-fresh-tvar)))
-        (setq bindings (tl-compose-bindings bindings (cdr ra)))
-        (setq ftype (tl-apply-pi (tl-apply-bindings ftype bindings)
-                                 (tl-expr-term env arg)))
-        (setq aty (tl-apply-bindings aty bindings))
-        (let ((u (tl-unify-types ftype (tl-tarrow aty res) bindings)))
-          (cond ((car u)
-                 (setq bindings (cdr u))
-                 (setq ftype (tl-apply-bindings res bindings)))
-                (tl-type-lenient
-                 (setq ftype res))
-                (t
-                 (signal 'termlisp-type-error
-                         (list (format "Cannot apply %S to %S" head arg))))))))
+    (cl-labels
+        ((infer-arg (arg)
+           (let* ((ra (tl-infer (tl-zonk-env env bindings) arg))
+                  (aty (car ra)))
+             (setq bindings (tl-compose-bindings bindings (cdr ra)))
+             (tl-apply-bindings aty bindings)))
+         (check-arg (aty want arg)
+           (let ((u (tl-unify-types aty want bindings)))
+             (unless (or (car u) tl-type-lenient)
+               (signal 'termlisp-type-error
+                       (list (format "Cannot apply %S to %S" head arg))))
+             (when (car u) (setq bindings (cdr u))))))
+      (let ((remaining args))
+        (while remaining
+          (let* ((arg (car remaining))
+                 (aty (infer-arg arg)))
+            (setq ftype (tl-apply-pi (tl-apply-bindings ftype bindings)
+                                     (tl-expr-term env arg)))
+            (let ((deref (tl-type-deref (tl-apply-bindings ftype bindings))))
+              (cond
+               ((tl-tvariadic-p deref)
+                (let ((fixed (tl-tvariadic-fixed deref))
+                      (rest (tl-tvariadic-rest deref))
+                      (result (tl-tvariadic-result deref)))
+                  (if fixed
+                      (progn
+                        (check-arg aty (car fixed) arg)
+                        (setq remaining (cdr remaining))
+                        (setq ftype
+                              (cond
+                               ((cdr fixed)
+                                (tl-tvariadic (cdr fixed) rest result))
+                               (remaining
+                                ;; More arguments follow: they are the
+                                ;; collected tail of this same call.
+                                (tl-tvariadic nil rest result))
+                               (t
+                                ;; Exactly the fixed arguments: the call
+                                ;; has an empty rest list.
+                                result))))
+                    ;; No fixed arguments left: everything remaining is
+                    ;; one element of the tail.
+                    (let ((r rest))
+                      (while remaining
+                        (let ((a (car remaining)))
+                          (check-arg (infer-arg a) r a)
+                          (setq remaining (cdr remaining))))
+                      (setq ftype result)))))
+               (t
+                (let ((res (tl-fresh-tvar)))
+                  (let ((u (tl-unify-types deref (tl-tarrow aty res)
+                                           bindings)))
+                    (cond ((car u)
+                           (setq bindings (cdr u))
+                           (setq ftype (tl-apply-bindings res bindings)))
+                          (tl-type-lenient
+                           (setq ftype res))
+                          (t
+                           (signal 'termlisp-type-error
+                                   (list (format "Cannot apply %S to %S"
+                                                 head arg))))))
+                  (setq remaining (cdr remaining)))))))))
+      ;; A zero-argument call has no iteration in which to reach the
+      ;; tail.  With no fixed arguments it is the empty-rest call; with
+      ;; some, it is a partial application and keeps its function type.
+      (when (and (null args)
+                 (tl-tvariadic-p (tl-type-deref
+                                  (tl-apply-bindings ftype bindings)))
+                 (null (tl-tvariadic-fixed
+                        (tl-type-deref (tl-apply-bindings ftype bindings)))))
+        (setq ftype (tl-tvariadic-result
+                     (tl-type-deref (tl-apply-bindings ftype bindings))))))
     (cons (tl-apply-bindings ftype bindings) bindings)))
 
 (defun tl-infer-arg-types-of-constructor (cty n)
@@ -1762,6 +1906,21 @@ Return `(LOCAL-BINDINGS . SUBST)'."
    ((and (consp pat) (eq (car pat) :list))
     ;; List types are deferred; the bound variable is left unconstrained.
     (cons (list (cons (cadr pat) (tl-fresh-tvar))) nil))
+   ((and (consp pat) (eq (car pat) :rest))
+    ;; A variadic parameter: the function takes any number of further
+    ;; arguments, and the body sees the ones it got as a homogeneous
+    ;; `List'.  The parameter's own arrow domain is `Rest r' so that a
+    ;; call site can tell a collected tail from an ordinary final
+    ;; `List' argument; see `tl-infer-application'.
+    (let* ((elt (tl-fresh-tvar))
+           (u (tl-unify-types expected
+                              (tl-tcon 'Rest (list elt))
+                              nil)))
+      (unless (car u)
+        (signal 'termlisp-type-error
+                (list (format "Rest parameter %S mismatches" pat))))
+      (cons (list (cons (cadr pat) (tl-tcon 'List (list elt))))
+            (cdr u))))
    ((and (consp pat) (eq (car pat) :lambda))
     (cons (list (cons (cadr pat) expected)) nil))
    ((and (consp pat) (eq (car pat) 'guard))
@@ -1838,7 +1997,8 @@ the same reading `tl-infer-pattern' gives the pattern."
    ((eq pat '_) nil)
    ((symbolp pat) (unless (tl-constructor-name-p env pat) (list pat)))
    ((and (consp pat) (memq (car pat) '(:literal :dot))) nil)
-   ((and (consp pat) (memq (car pat) '(:list :lambda))) (list (cadr pat)))
+   ((and (consp pat) (memq (car pat) '(:list :rest :lambda)))
+    (list (cadr pat)))
    ((and (consp pat) (eq (car pat) 'guard))
     (tl-pattern-bound-names env (cadr pat)))
    ((and (consp pat) (memq (car pat) '(or and)))
@@ -2003,11 +2163,14 @@ arity."
       (if (catch 'tl-clause-inconsistent
             (dolist (clause clauses)
               (let* ((tl-current-level (1+ tl-current-level))
-                     (params (car clause))
+                     (split (tl-params-split (car clause)))
+                     (fixed (car split))
+                     (rest (cdr split))
                      (body (cdr clause))
-                     (ptypes (mapcar (lambda (_) (tl-fresh-tvar)) params))
+                     (ptypes (mapcar (lambda (_) (tl-fresh-tvar)) fixed))
+                     (rest-type (and rest (tl-fresh-tvar)))
                      (binds nil)
-                     (ps params)
+                     (ps fixed)
                      (pts ptypes))
                 (while ps
                   (let ((r (tl-infer-pattern
@@ -2016,6 +2179,8 @@ arity."
                     (setq binds (append (car r) binds)
                           bindings (tl-compose-bindings bindings (cdr r)))
                     (setq ps (cdr ps) pts (cdr pts))))
+                (when rest
+                  (push (cons rest (tl-tcon 'List (list rest-type))) binds))
                 (let* ((binds-z (mapcar (lambda (cell)
                                           (cons (car cell)
                                                 (tl-apply-bindings
@@ -2024,12 +2189,19 @@ arity."
                        (env2 (tl-tenv-extend (cons nil env) binds-z))
                        (rb (tl-infer (tl-zonk-env env2 bindings) body)))
                   (setq bindings (tl-compose-bindings bindings (cdr rb)))
-                  (let ((ctype (tl-apply-bindings (car rb) bindings)))
-                    (dolist (pt (reverse (mapcar (lambda (p)
-                                                   (tl-apply-bindings
-                                                    p bindings))
-                                                 ptypes)))
-                      (setq ctype (tl-tarrow pt ctype)))
+                  (let* ((ctype (tl-apply-bindings (car rb) bindings))
+                         (domain-types (mapcar (lambda (p)
+                                                 (tl-apply-bindings
+                                                  p bindings))
+                                               ptypes)))
+                    (if rest
+                        (setq ctype
+                              (tl-tvariadic
+                               domain-types
+                               (tl-apply-bindings rest-type bindings)
+                               ctype))
+                      (dolist (pt (reverse domain-types))
+                        (setq ctype (tl-tarrow pt ctype))))
                     ;; Each clause is checked against its own instance of
                     ;; the signature, not against one type shared by all
                     ;; of them: a pattern match on an indexed family
@@ -2040,11 +2212,12 @@ arity."
                     ;; elaboration bidirectional: with a signature the
                     ;; clause is *checked* against it, and only in the
                     ;; signature's absence is its type inferred.
-                    (let* ((target (tl-clause--peel-pis
-                                    env
-                                    (if sig (car (tl-instantiate-scheme sig))
-                                      placeholder)
-                                    params))
+                    (let* ((target (tl-type-variadic-normalize
+                                    (tl-clause--peel-pis
+                                     env
+                                     (if sig (car (tl-instantiate-scheme sig))
+                                       placeholder)
+                                     fixed)))
                            (u (tl-unify-types target ctype bindings)))
                       (unless (car u)
                         (if (or tl-type-lenient tl-type-lenient-clauses)
@@ -2232,7 +2405,8 @@ parameters (see `tl-signature-binders'), which is what lets
 `(n m : Nat) -> Vec a n -> Vec a m -> Vec a (plus n m)' be written
 without the caller ever passing `n' or `m'."
   (let* ((name (cadr form))
-         (ty (tl-signature-binders (tl-type-parse (caddr form))))
+         (ty (tl-type-variadic-normalize
+              (tl-signature-binders (tl-type-parse (caddr form)))))
          (sc (tl-tscheme (tl-free-tvars ty) ty)))
     (when (fboundp 'tl-kind-check-scheme)
       (tl-kind-check-scheme env sc))
@@ -2254,7 +2428,7 @@ and instance implementations are checked against that signature."
       (car target))
      ((consp target)
       (let* ((name (car target))
-             (params (cdr target))
+             (params (tl-params-normalize (cdr target)))
              (body (caddr form))
              (clauses (append (gethash name (tl-env-clauses env))
                               (list (cons params body)))))

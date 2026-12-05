@@ -376,6 +376,86 @@
 (tl-test-reject tl-variadic-min-arity "(min)"
                 "min expects at least 1 argument" '(:type-check t))
 
+;;; Variadic lambdas
+;;
+;; A dotted tail collects the remaining arguments as an ordinary
+;; homogeneous `List', the way Scheme's rest parameter does.  The call
+;; site sees a `->*' type, so exactly the fixed arguments mean an empty
+;; tail rather than a partial application, and a function that merely
+;; *returns* a variadic function is not mistaken for one.
+(tl-test-eval tl-variadic-lambda-collects
+              "(define (collect . xs) xs) (collect 1 2 3)"
+              "(Cons 1 (Cons 2 (Cons 3 Nil)))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-empty
+              "(define (collect . xs) xs) (collect)"
+              "Nil" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-fixed-and-rest
+              "(define (f a b . rest) (Cons a (Cons b rest))) (f 1 2 3 4)"
+              "(Cons 1 (Cons 2 (Cons 3 (Cons 4 Nil))))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-exact-fixed
+              "(define (f a b . rest) (Cons a (Cons b rest))) (f 1 2)"
+              "(Cons 1 (Cons 2 Nil))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-clauses
+              (concat "(define (f True . r) (Cons 1 r))"
+                      " (define (f False . r) (Cons 2 r))"
+                      " (f False 9 8)")
+              "(Cons 2 (Cons 9 (Cons 8 Nil)))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-partial-then-rest
+              "(define (f a b . r) (Cons a (Cons b r))) ((f 1) 2 3)"
+              "(Cons 1 (Cons 2 (Cons 3 Nil)))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-partial-before-fixed
+              "(define (f a b . rest) rest) (f 1)"
+              "#<partial>" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-expr
+              "((lambda (a . rest) (Cons a rest)) 1 2 3)"
+              "(Cons 1 (Cons 2 (Cons 3 Nil)))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-bare-params
+              "((lambda xs xs) 1 2 3)"
+              "(Cons 1 (Cons 2 (Cons 3 Nil)))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-explicit-marker
+              "(define (f (:rest xs)) xs) (f 1 2)"
+              "(Cons 1 (Cons 2 Nil))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-is-a-list
+              "(define (total . xs) (foldl + 0 xs)) (total 1 2 3)"
+              "6" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-exact-fractions
+              "(define (sum-rest . xs) (foldl + 0/1 xs)) (sum-rest 1/2 1/3 1/6)"
+              "1" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-shadowing
+              "(define (apply-one f . xs) (f (foldl + 0 xs))) (apply-one (lambda (x) (+ x 1)) 4)"
+              "5" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-local
+              "(let ((f (lambda (a . rest) rest))) (f 0 1 2))"
+              "(Cons 1 (Cons 2 Nil))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-returned-not-called
+              "(define (g a) (lambda (b . rest) (Cons b rest))) (g 1)"
+              "#<closure>" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-returned-applied
+              "(define (g a) (lambda (b . rest) (Cons b rest))) ((g 1) 2 3)"
+              "(Cons 2 (Cons 3 Nil))" '(:type-check t))
+(tl-test-eval tl-variadic-lambda-signature
+              (concat "(: f (Int -> Int -> (Rest Int) -> Int))\n"
+                      "(define (f a b . rest) (+ a b))\n"
+                      "(f 1 2)")
+              "3" '(:type-check t))
+;; The collected tail is homogeneous and its elements are checked at
+;; the element type, not merely accepted.
+(tl-test-reject tl-variadic-lambda-heterogeneous
+  "(define (collect . xs) xs) (collect 1 \"two\")"
+  "Cannot apply collect to \"two\"" '(:type-check t))
+(tl-test-reject tl-variadic-lambda-signature-element
+  (concat "(: collect ((Rest Int) -> (List Int)))\n"
+          "(define (collect . xs) xs)\n"
+          "(collect 1 \"two\")")
+  "Cannot apply collect to \"two\"" '(:type-check t))
+(ert-deftest tl-variadic-lambda-dotted-data ()
+  "An IR-generated dotted parameter list normalises like source syntax."
+  (should (equal (tl-params-normalize (cons 'a (cons 'b 'rest)))
+                 '(a b (:rest rest))))
+  ;; The empty parameter list is nullary, not a bare rest symbol.
+  (should (null (tl-params-normalize nil)))
+  (should (null (tl-params-normalize '()))))
+
 ;;; The aldor--.hs skeleton: six mutually recursive trees
 
 ;; `~/aldor--.hs' is the Haskell sketch of an Aldor interpreter's AST:

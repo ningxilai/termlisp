@@ -1124,6 +1124,27 @@ and `(z \"s\")' then went through."
     (should (tl-kind-check env (tl-tcon 'Box (list (tl-tint)))))
     (should-error (tl-kind-check env (tl-tcon 'Box (list (tl-tint) (tl-tint)))))))
 
+;;; Variadic function types
+
+(ert-deftest tl-variadic-type-normalize ()
+  "A `(Rest r)' domain becomes a variadic tail, including under a Pi."
+  (let* ((a (tl-fresh-tvar))
+         (b (tl-fresh-tvar))
+         (r (tl-tint))
+         (rest (tl-tcon 'Rest (list r)))
+         (plain (tl-tarrow a (tl-tarrow b (tl-tarrow rest (tl-tint))))))
+    (let ((n (tl-type-variadic-normalize plain)))
+      (should (tl-tvariadic-p n))
+      (should (equal (tl-tvariadic-fixed n) (list a b)))
+      (should (eq (tl-tvariadic-rest n) r))
+      (should (equal (tl-type-to-datum (tl-tvariadic-result n)) 'Int)))
+    ;; A kept dependent binder must not hide the tail in its codomain.
+    (let* ((cod (tl-tarrow rest (tl-tint)))
+           (pi (tl-tcon 'Pi (list a (tl-tint) cod)))
+           (n (tl-type-variadic-normalize pi)))
+      (should (eq (tl-tcon-name n) 'Pi))
+      (should (tl-tvariadic-p (nth 2 (tl-tcon-args n)))))))
+
 ;;; Constraint improvement
 
 (ert-deftest tl-fundep-improvement ()

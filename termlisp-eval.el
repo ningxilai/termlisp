@@ -95,11 +95,12 @@
 (defun tl-compile-lambda-params (params env)
   "Compile PARAMS as term-lisp patterns using the constructors of ENV.
 A bare symbol that names a nullary constructor is a constructor pattern,
-exactly as it is in a `define' clause."
+exactly as it is in a `define' clause.  A dotted tail or a bare symbol
+is first read as the canonical `(:rest NAME)' parameter."
   (mapcar (lambda (p)
             (tl-pattern-parse
              p (lambda (s) (gethash s (tl-env-constructors env)))))
-          params))
+          (tl-params-normalize params)))
 
 ;;; Clause selection -----------------------------------------------------
 
@@ -133,11 +134,18 @@ exactly as it is in a `define' clause."
       (setq clauses (cdr clauses)))
     result))
 
+(defun tl-params-rest-p (params)
+  "Non-nil when compiled PARAMS has a rest parameter.
+Both the macro spelling `rest' and the runtime `list-rest' absorb the
+remaining arguments."
+  (cl-some (lambda (p) (memq (car-safe p) '(rest list-rest))) params))
+
 (defun tl-clause-arity (clause)
   "Return the number of arguments CLAUSE binds.
 That is its parameter count less any `rest' parameter, which
 absorbs whatever else the call supplies."
-  (cl-count-if-not (lambda (p) (eq (car p) 'rest)) (tl-clause-params clause)))
+  (cl-count-if-not (lambda (p) (memq (car-safe p) '(rest list-rest)))
+                   (tl-clause-params clause)))
 
 (defun tl-clauses-min-arity (clauses)
   "Return the smallest arity among CLAUSES."
@@ -186,12 +194,18 @@ produces.  LABEL names the callee in the no-clause error."
                      (append (tl-partial-args fv) arg-thunks)
                      label))
    ((tl-closure-p fv)
-    (let ((params (tl-closure-params fv)))
-      (if (< (length arg-thunks) (length params))
+    (let* ((params (tl-closure-params fv))
+           (arity (cl-count-if-not
+                   (lambda (p) (memq (car-safe p) '(rest list-rest)))
+                   params))
+           (has-rest (tl-params-rest-p params)))
+      (if (< (length arg-thunks) arity)
           (tl-make-partial fv arg-thunks)
         (let ((m (tl-match-seq
                   params
-                  (cl-subseq arg-thunks 0 (length params))
+                  (if has-rest
+                      arg-thunks
+                    (cl-subseq arg-thunks 0 arity))
                   nil (tl-match-ctx-for-eval))))
           (unless m
             (signal 'termlisp-eval-error
@@ -199,7 +213,9 @@ produces.  LABEL names the callee in the no-clause error."
                                   (tl-closure-params fv)))))
           (list (tl-closure-body fv)
                 (append (cdr m) (tl-closure-env fv))
-                (nthcdr (length params) arg-thunks))))))
+                (if has-rest
+                    nil
+                  (nthcdr arity arg-thunks)))))))
    ((tl-function-p fv)
     (tl-apply-clauses (tl-function-clauses fv) arg-thunks label))
    ((and (symbolp fv)
@@ -1378,10 +1394,7 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
   (let ((target (cadr form)))
     (if (consp target)
         (let* ((name (car target))
-               (params (mapcar (lambda (p)
-                                 (tl-pattern-parse
-                                  p (lambda (s) (gethash s (tl-env-constructors env)))))
-                               (cdr target)))
+               (params (tl-compile-lambda-params (cdr target) env))
                (clause (tl-make-clause name params (caddr form))))
           (puthash name
                    (append (gethash name (tl-env-functions env)) (list clause))
@@ -1485,10 +1498,7 @@ forward-name registration and signature checking included."
                   (gethash name (tl-env-clauses env)))
         (signal 'termlisp-type-error
                 (list (format "rewrite of %s: no such function to extend" name))))
-      (let* ((params (mapcar (lambda (p)
-                               (tl-pattern-parse
-                                p (lambda (s) (gethash s (tl-env-constructors env)))))
-                             (cdr target)))
+      (let* ((params (tl-compile-lambda-params (cdr target) env))
              ;; The rule a single clause is: NAME applied to the pattern,
              ;; rewriting to the body.  `tl-nbe--make-rule' returns nil
              ;; for a clause the type layer could never choose -- guard,

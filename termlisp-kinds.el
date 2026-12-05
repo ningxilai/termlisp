@@ -52,8 +52,8 @@
     (DoubleFloat . 0) (MachineInteger . 0) (SingleInteger . 0)
     (AldorInteger . 0) (Bool . 0) (Boolean . 0) (Character . 0)
     (String . 0) (Unit . 0)
-    (-> . 2) (List . 1) (Array . 1) (PrimitiveArray . 1) (Vector . 1)
-    (Generator . 1) (Ref . 1) (Store . 1))
+    (-> . 2) (List . 1) (Rest . 1) (Array . 1) (PrimitiveArray . 1)
+    (Vector . 1) (Generator . 1) (Ref . 1) (Store . 1))
   "Arity of the prelude/known type constructors, from which kinds derive.")
 
 (defun tl-karr (a b) (tl-make-node 'karr (list a b) t))
@@ -527,6 +527,14 @@ its head's kind."
     (let ((a (tl-tcon-args ty)))
       (tl-kind-check env (nth 1 a))
       (tl-karr (tl-kind-infer env (nth 0 a)) tl-kind-star)))
+   ;; A variadic function type has a variable number of domains: every
+   ;; child, fixed domain, collected element and result alike, is a
+   ;; proper type.
+   ((and (tl-tcon-p ty) (eq (tl-node-head ty) '->*)
+         (>= (length (tl-tcon-args ty)) 2))
+    (dolist (a (tl-tcon-args ty))
+      (tl-kind-check env a))
+    tl-kind-star)
    ((tl-tcon-p ty)
     (let ((head (tl-type-deref (tl-tcon-name ty)))
           (args (tl-tcon-args ty)))

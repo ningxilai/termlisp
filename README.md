@@ -294,6 +294,23 @@ parameters, so a parameter can destructure its argument:
 A parameter pattern that does not match its argument is a runtime
 `No matching clause` error, just as a non-matching `define` clause is.
 
+A parameter list may also end in a dotted tail, Scheme's rest parameter:
+
+```lisp
+(define (collect a . rest) (Cons a rest))
+(collect 1 2 3)              ; (Cons 1 (Cons 2 (Cons 3 Nil)))
+((lambda xs xs) 1 2)         ; (Cons 1 (Cons 2 Nil))
+```
+
+The tail is an ordinary homogeneous `List`, not the raw syntax list a
+macro's `(:list NAME)` receives, so `foldl`, `length` and the rest of the
+list library apply to it. `(a b (:rest rest))` is the explicit spelling
+and means the same as `(a b . rest)`. The function's type is
+`a -> b -> (Rest r) -> c`; a signature may write that directly, and the
+body sees `rest : List r`. Supplying exactly the fixed arguments is a
+call with an empty tail, not a partial application; supplying fewer is
+still partial.
+
 An ordinary `let` reads its binding names the same way, so a binding can
 destructure the value on its right:
 
@@ -597,7 +614,8 @@ a compiled one:
 | `(:literal EXPR)` | `(lit EXPR)` | compare with the value of `EXPR` |
 | `(:dot EXPR)` | `(dot EXPR)` | same value test, and say what it means |
 | `(Ctor P...)` | `(con ...)` | destructure a constructor |
-| `(:list NAME)` | `(rest . NAME)` | bind the remaining sequence elements |
+| `(:list NAME)` | `(rest . NAME)` | bind the remaining syntax elements of a macro |
+| `(:rest NAME)` | `(list-rest . NAME)` | bind the remaining arguments as a `List` |
 | `(:lambda NAME)` | `(lam . NAME)` | bind a function value |
 | `(guard PAT EXPR)` | | `PAT` must match *and* `EXPR` must be `True` |
 | `(or P...)` / `(and P...)` | | alternatives, or conjunction |
@@ -607,15 +625,23 @@ constructor position, in which case it is that constructor. Repeating a
 variable inside one pattern is a *constraint*, not a shadow: both
 occurrences must bind equal values.
 
-`(:list NAME)` must be the **last** pattern in its list; anything after
-it signals `` `:list' pattern must be last ``. A `guard` also needs its
-test to reduce to the literal `True` — anything else counts as a failed
-match rather than an error.
+A rest pattern must be the **last** pattern in its list; anything after
+it signals `A rest pattern must be last`. A `guard` also needs its test
+to reduce to the literal `True` — anything else counts as a failed match
+rather than an error.
+
+The two rest spellings are deliberately different. `(:list NAME)` binds
+the remaining *syntax* elements as a host list, which is what macros such
+as `let*` consume. `(:rest NAME)` is the runtime parameter: it binds the
+remaining arguments as a termlisp `List`, and a dotted tail is its
+shorthand. `(:list NAME)` therefore keeps its meaning inside a macro
+even though both tags share one matcher.
 
 ```lisp
 (define (car (Pair a b)) a)          ; destructuring
 (define (is-zero (:literal 0)) True) ; value matching
-(define (list (:list rest)) rest)    ; remaining arguments
+(define (list (:list rest)) rest)    ; macro syntax, not runtime values
+(define (collect . rest) rest)       ; runtime List of the arguments
 (define (map a (:lambda fun)) (fun a)) ; passing a function
 ```
 
@@ -634,9 +660,9 @@ checker what stands at a position a constructor pattern could not name:
 ```
 
 The compiled tag is `dot`, but the surface spelling carries the colon,
-like `:literal`, `:list` and `:lambda`. Writing `(dot (plus n m))` makes
-`dot` a constructor name and fails with `Unknown constructor in pattern:
-dot`.
+like `:literal`, `:list`, `:rest` and `:lambda`. Writing
+`(dot (plus n m))` makes `dot` a constructor name and fails with
+`Unknown constructor in pattern: dot`.
 
 At the value level it constrains nothing a literal would not. What it buys
 is at the type level: `tl-clause--pattern-term` hands the checker the term

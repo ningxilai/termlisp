@@ -344,17 +344,58 @@ still walks the arguments, so an unknown name inside one is caught."
 
 (defun tl-ir-apply (_env ftype arg-types bindings)
   "Unify FTYPE with the arrow ARG-TYPES -> R and return (R . BINDINGS).
-An arity mismatch (tuples vs curried parameters) is tolerated: the
-result is left unconstrained rather than aborting the whole program."
-  (let ((res (tl-fresh-tvar))
-        (want nil))
-    (setq want res)
-    (dolist (at (reverse arg-types))
-      (setq want (tl-tarrow at want)))
-    (let ((r (tl-unify-types (tl-apply-bindings ftype bindings) want bindings)))
-      (if (car r)
-          (cons (tl-apply-bindings res (cdr r)) (cdr r))
-        (cons res bindings)))))
+A variadic tail consumes every remaining argument, exactly as a direct
+call does.  An arity mismatch (tuples vs curried parameters) is
+tolerated: the result is left unconstrained rather than aborting the
+whole program."
+  (let ((cur (tl-type-variadic-normalize (tl-apply-bindings ftype bindings)))
+        (ats arg-types)
+        (failed nil))
+    (while (and ats (not failed))
+      (let ((deref (tl-type-deref cur)))
+        (if (tl-tvariadic-p deref)
+            (let ((fixed (tl-tvariadic-fixed deref))
+                  (rest (tl-tvariadic-rest deref))
+                  (result (tl-tvariadic-result deref)))
+              (if fixed
+                  (let ((u (tl-unify-types (car ats) (car fixed) bindings)))
+                    (if (car u)
+                        (progn
+                          (setq bindings (cdr u)
+                                ats (cdr ats))
+                          (setq cur (cond
+                                     ((cdr fixed)
+                                      (tl-tvariadic (cdr fixed) rest result))
+                                     (ats
+                                      (tl-tvariadic nil rest result))
+                                     (t result))))
+                      (setq failed t)))
+                (dolist (at ats)
+                  (unless failed
+                    (let ((u (tl-unify-types at rest bindings)))
+                      (if (car u)
+                          (setq bindings (cdr u))
+                        (setq failed t)))))
+                (unless failed
+                  (setq cur result
+                        ats nil))))
+          (let ((res (tl-fresh-tvar)))
+            (let ((u (tl-unify-types deref (tl-tarrow (car ats) res)
+                                     bindings)))
+              (if (car u)
+                  (setq bindings (cdr u)
+                        cur (tl-apply-bindings res bindings)
+                        ats (cdr ats))
+                (setq failed t)))))))
+    (cond
+     (failed (cons (tl-fresh-tvar) bindings))
+     ;; Exactly the fixed arguments of a variadic function: the call has
+     ;; an empty rest list, not a pending function.
+     ((and (null ats)
+           (tl-tvariadic-p (tl-type-deref cur))
+           (null (tl-tvariadic-fixed (tl-type-deref cur))))
+      (cons (tl-tvariadic-result (tl-type-deref cur)) bindings))
+     (t (cons cur bindings)))))
 
 (defun tl-infer-ir-funcall (env expr)
   (let* ((rf (tl-infer env (nth 1 expr)))

@@ -1318,3 +1318,29 @@ syntax and gives the language a user macro system in the Lux shape.
   a section documents the R6RS predicates, arithmetic, conversions and
   the variadic operand counts.
 - [x] Gates: `make test` green (912), `make compile` 0 warnings.
+
+## Round: variadic lambda parameters
+
+- [x] **Dotted rest parameters** — `(define (f a b . rest) ...)`,
+  `(lambda (a . rest) ...)`, a bare symbol parameter list
+  `(lambda args ...)`, and the explicit `(:rest rest)` marker all
+  collect the remaining arguments as an ordinary termlisp `List`.
+  The compiled tag `list-rest` keeps this apart from the macro `:list`,
+  which still binds raw syntax for `let*` and friends.
+- [x] **Static type** — a variadic function infers
+  `a -> b -> (Rest r) -> c`, normalised internally to a variadic arrow
+  so a call site knows where the tail starts; the body sees
+  `rest : List r`, and every element is checked at `r`.  Supplying
+  exactly the fixed arguments is an empty-tail call, not a partial
+  application; supplying fewer is still partial.
+- [x] **Evaluator and IR** — closures and clause functions match the
+  tail with `tl-match-seq`, a partial application keeps its pending
+  arguments, `tl-clause-arity` excludes the tail, and the IR application
+  path consumes a variadic tail the same way.
+- [x] **Tests** — dotted, explicit, bare, empty, partial, multi-clause,
+  returned-lambda and signature cases; heterogeneous tails are
+  rejected.
+- [x] **README** — the expression section documents the rest parameter
+  and its type, and the pattern table distinguishes `:list` from
+  `:rest`.
+- [x] Gates: `make test` green (933), `make compile` 0 warnings.
