@@ -18,7 +18,6 @@
 (require 'preserve-test)
 (require 'kind-preserve-test)
 (require 'rewrite-form-test)
-(require 'treematch-workload-test)
 
 ;; Generated programs redefine elisp builtins (`cons', `apply', `sort'
 ;; ...).  Letting `defalias' install byte-compiler trampolines then

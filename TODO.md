@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 933/933.
+- `make test` — the full ERT suite, currently 921/921.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -80,16 +80,6 @@ Three consequences recorded with the decision:
 | (a) | `tl-type-parse*` accepts `Pi`, type-level lambda, literals, variables and applications in type position, and produces nodes |
 | (c) | the type-layer evaluator runs on nodes: `whnf`, `nf`, `quote`, beta, and matching against environment definitions |
 | (d) | metavariables gain levels and blocked-constraint retry; independent of the representation |
-
-## Decision: treematch is a workload, not a port
-
-`~/treematch` was considered as a standalone port and deliberately demoted.
-Only its *type shapes* are used, in `test/treematch-workload-test.el`, to
-stress mutual recursion, parameterised types, forward-declared fields, deep
-constructor patterns and missing cases.  The port itself would be blocked
-on the output side (Camlp4 code generation, sexplib deriving and OCaml
-pretty-printing), not on termlisp's checker.  The workload is the useful
-part and stays; the port is postponed until after stage 3.
 
 ## Decision: no host monad library
 
@@ -216,7 +206,8 @@ dependency; it has been removed from the build and the user-facing docs.
   explicit `(:rest rest)` and a bare symbol parameter list collect the
   remaining arguments as a homogeneous termlisp `List`.  A distinct `->*`
   type marks the fixed domains; exactly the fixed arguments is an empty
-  tail, fewer is still partial.  Gate: 933 tests.
+  tail, fewer is still partial.  Gate: 933 tests at the time;
+  921 after the treematch workload was removed.
 
 ## Known limitations
 

@@ -1725,7 +1725,7 @@ make compile   ; byte-compile
 make clean     ; remove .elc files
 ```
 
-The ERT suite lives on `dev` (`make test` there runs it; 933 tests).
+The ERT suite lives on `dev` (`make test` there runs it; 921 tests).
 
 ## Scope
 
