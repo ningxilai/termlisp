@@ -945,6 +945,21 @@ to use all 53 bits keeps no suffix.  For example:
 (number->string 0.5 10 5)       ; "0.5|5"
 ```
 
+An inexact double switches to exponential notation when its leading
+digit falls below the minus third or at the tenth power of the output
+radix, as Chez does; the exponent is spelled in that radix, with no
+plus sign, and a positional integral value keeps a trailing `.0`.
+Radixes above ten stay positional, because `e` is a digit there.  A
+bigfloat, whose exponent is unbounded, follows the same threshold: an
+extreme value prints as `4.13e1455` instead of unfolding into hundreds
+of digits, while an ordinary one keeps its exact positional spelling.
+
+```lisp
+(number->string 1e10)           ; "1e10"
+(number->string 1e-4)           ; "1e-4"
+(number->string 1024.0 2)       ; "1e1010"
+```
+
 The arithmetic, comparison and boolean operators are variadic in the
 Lisp tradition, not just binary. `(+ 1 2 3 4)` is `10`, `(+)` is `0`,
 `(*)` is `1`, `(- 10 1 2)` is `7`, `(/ 2)` is the reciprocal `1/2`,
