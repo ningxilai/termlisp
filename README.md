@@ -891,7 +891,8 @@ to select anything.
 Numeric literals are inferred `Int` regardless of their runtime
 representation, so `sin`/`cos`/`tan`/`exp`/`log`/`sqrt` are typed
 `Int -> Int`, and so are the roundings `floor`/`ceiling`/`round`,
-which answer a whole number in any case. Rational and complex literals
+which answer a whole number in any case (inexact when the argument is
+inexact). Rational and complex literals
 are likewise `Int`: the static tower has no subtyping, and what the
 checker needs for `1/2` is that it is a value rather than a call.
 

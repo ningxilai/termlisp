@@ -75,12 +75,12 @@
 (tl-test-eval tl-prelude-op-lte "(<= 2 2)" "True")
 (tl-test-eval tl-prelude-op-gt "(> 1 2)" "False")
 (tl-test-eval tl-prelude-op-gte "(>= 2 2)" "True")
-(tl-test-eval tl-prelude-sin "(sin 0)" "0.0")
-(tl-test-eval tl-prelude-cos "(cos 0)" "1.0")
-(tl-test-eval tl-prelude-tan "(tan 0)" "0.0")
-(tl-test-eval tl-prelude-exp "(exp 0)" "1.0")
-(tl-test-eval tl-prelude-log "(log 1)" "0.0")
-(tl-test-eval tl-prelude-sqrt "(sqrt 4)" "2.0")
+(tl-test-eval tl-prelude-sin "(sin 0)" "0")
+(tl-test-eval tl-prelude-cos "(cos 0)" "1")
+(tl-test-eval tl-prelude-tan "(tan 0)" "0")
+(tl-test-eval tl-prelude-exp "(exp 0)" "1")
+(tl-test-eval tl-prelude-log "(log 1)" "0")
+(tl-test-eval tl-prelude-sqrt "(sqrt 4)" "2")
 (tl-test-eval tl-prelude-format-int "(format \"~a\" 5)" "5")
 (tl-test-eval tl-prelude-format-bool "(format \"~a\" True)" "True")
 ;; A constructor application has no Aldor OutputType here, and it used
@@ -138,8 +138,8 @@
 (tl-test-eval tl-arith-floor-is-spellable-over-quo
   "(define (floor-spelled x)
      (if (and (< x 0) (> (quo x 1) x)) (- (quo x 1) 1) (quo x 1)))
-   (and (eq (floor-spelled -7.5) (floor -7.5))
-        (eq (floor-spelled 7.5) (floor 7.5)))"
+   (and (= (floor-spelled -7.5) (floor -7.5))
+        (= (floor-spelled 7.5) (floor 7.5)))"
   "True" '(:type-check t))
 (tl-test-eval tl-arith-mod-floors "(mod -7 2)" "1" '(:type-check t))
 (tl-test-eval tl-arith-cl-gcd "(cl-gcd -12 18)" "6" '(:type-check t))
@@ -152,10 +152,16 @@
 (tl-test-eval tl-arith-odd-true "(odd? 5)" "True" '(:type-check t))
 (tl-test-eval tl-arith-neq-true "(neq 1 2)" "True" '(:type-check t))
 (tl-test-eval tl-arith-neq-false "(neq 2 2)" "False" '(:type-check t))
-(tl-test-eval tl-arith-floor "(floor 7.5)" "7" '(:type-check t))
-(tl-test-eval tl-arith-ceiling "(ceiling 7.2)" "8" '(:type-check t))
+(tl-test-eval tl-arith-floor "(floor 7.5)" "7.0" '(:type-check t))
+(tl-test-eval tl-arith-ceiling "(ceiling 7.2)" "8.0" '(:type-check t))
+(tl-test-eval tl-arith-truncate "(truncate 7.9)" "7.0" '(:type-check t))
 ;; `round' halves to even -- elisp's rule, and now the prelude's.
-(tl-test-eval tl-arith-round-half-to-even "(round 2.5)" "2" '(:type-check t))
+(tl-test-eval tl-arith-round-half-to-even "(round 2.5)" "2.0" '(:type-check t))
+;; An inexact input keeps its inexactness, so a negative value that
+;; rounds to zero keeps the sign too, as Chez does.
+(tl-test-eval tl-arith-floor-negative-zero-sign "(round -0.4)" "-0.0")
+(tl-test-eval tl-arith-truncate-negative-zero-sign "(truncate -0.4)" "-0.0")
+(tl-test-eval tl-arith-ceiling-negative-zero-sign "(ceiling -0.4)" "-0.0")
 (tl-test-reject tl-arith-quo-by-zero "(quo 7 0)" "Division by zero" '(:type-check t))
 (tl-test-reject tl-arith-mod-by-zero "(mod 7 0)" "Division by zero" '(:type-check t))
 
@@ -274,7 +280,7 @@
 (tl-test-eval tl-tower-magnitude "(magnitude 3+4i)" "5" '(:type-check t))
 (tl-test-eval tl-tower-make-rectangular "(make-rectangular 1 2)" "1+2i"
               '(:type-check t))
-(tl-test-eval tl-tower-make-polar "(make-polar 2 0)" "2.0" '(:type-check t))
+(tl-test-eval tl-tower-make-polar "(make-polar 2 0)" "2" '(:type-check t))
 (tl-test-eval tl-tower-exact-conversion "(exact 0.5)" "1/2" '(:type-check t))
 (tl-test-eval tl-tower-inexact-conversion "(inexact 1/2)" "0.5" '(:type-check t))
 (tl-test-eval tl-tower-numeric-equality
@@ -287,8 +293,7 @@
               '(:type-check t))
 ;; The optional radix cannot ride on a fixed-arity HM scheme; it is a
 ;; runtime extension, pinned without the static check.
-(tl-test-eval tl-tower-number-to-string-radix "(number->string 255 16)" "ff")
-(tl-test-eval tl-tower-string-to-number "(string->number \"1/3\")" "1/3"
+(tl-test-eval tl-tower-number-to-string-radix "(number->string 255 16)" "ff")(tl-test-eval tl-tower-string-to-number "(string->number \"1/3\")" "1/3"
               '(:type-check t))
 (tl-test-eval tl-tower-string-to-complex "(string->number \"1+2i\")" "1+2i"
               '(:type-check t))
@@ -303,13 +308,113 @@
 (tl-test-eval tl-tower-caret-negative "(^ 2 -3)" "1/8" '(:type-check t))
 (tl-test-eval tl-tower-floor-fraction "(floor 7/2)" "3" '(:type-check t))
 (tl-test-eval tl-tower-ceiling-fraction "(ceiling 7/2)" "4" '(:type-check t))
-(tl-test-eval tl-tower-round-fraction "(round 5/2)" "3" '(:type-check t))
+(tl-test-eval tl-tower-round-fraction "(round 5/2)" "2" '(:type-check t))
 (tl-test-eval tl-tower-quo-fraction "(quo 7/2 1)" "3" '(:type-check t))
 (tl-test-eval tl-tower-mod-fraction "(mod -7/2 2)" "1/2" '(:type-check t))
 (tl-test-reject tl-tower-division-by-zero "(/ 1 0)" "Division by zero"
                 '(:type-check t))
 (tl-test-reject tl-tower-quotient-by-zero "(quotient 1 0)" "Division by zero"
                 '(:type-check t))
+
+;;; IEEE special values, exactness, and the remaining numeric procedures
+
+(tl-test-eval tl-tower-reciprocal-zero "(/ 1 0.0)" "+inf.0")
+(tl-test-eval tl-tower-div-exact-zero-by-inexact-zero "(/ 0 0.0)" "0")
+(tl-test-eval tl-tower-div-inexact-zero-by-inexact-zero "(/ 0.0 0.0)"
+              "+nan.0")
+(tl-test-eval tl-tower-exact-zero-times-nan "(* 0 +nan.0)" "0")
+(tl-test-eval tl-tower-inexact-zero-times-nan "(* 0.0 +nan.0)" "+nan.0")
+(tl-test-eval tl-tower-add-nan "(+ 0 +nan.0)" "+nan.0")
+(tl-test-eval tl-tower-max-nan "(max +nan.0 1)" "+nan.0")
+(tl-test-eval tl-tower-max-inexact-contagion "(max 3.9 4)" "4.0")
+(tl-test-eval tl-tower-min-inexact-contagion "(min 1 2.0)" "1.0")
+(tl-test-eval tl-tower-max-signed-zero "(max -0.0 0.0)" "0.0")
+(tl-test-eval tl-tower-max-signed-zero-reverse "(max 0.0 -0.0)" "-0.0")
+(tl-test-eval tl-tower-sqrt-exact "(sqrt 4)" "2")
+(tl-test-eval tl-tower-sqrt-exact-fraction "(sqrt 1/4)" "1/2")
+(tl-test-eval tl-tower-sqrt-negative-exact "(sqrt -4)" "0+2i")
+(tl-test-eval tl-tower-sqrt-negative-infinity "(sqrt -inf.0)" "0.0+inf.0i")
+(tl-test-eval tl-tower-sqrt-infinity "(sqrt +inf.0)" "+inf.0")
+(tl-test-eval tl-tower-sqrt-inexact-fraction "(sqrt 2/3)"
+              "0.816496580927726")
+(tl-test-eval tl-tower-exp-zero "(exp 0)" "1")
+(tl-test-eval tl-tower-log-one "(log 1)" "0")
+(tl-test-eval tl-tower-log-negative "(log -1)"
+              "0.0+3.141592653589793i")
+(tl-test-eval tl-tower-sin-zero "(sin 0)" "0")
+(tl-test-eval tl-tower-cos-zero "(cos 0)" "1")
+(tl-test-eval tl-tower-tan-zero "(tan 0)" "0")
+(tl-test-eval tl-tower-asin-one "(asin 1)" "1.5707963267948966")
+(tl-test-eval tl-tower-acos-one "(acos 1)" "0")
+(tl-test-eval tl-tower-atan-two-arguments "(atan 1 2)"
+              "0.4636476090008061")
+(tl-test-eval tl-tower-atan-signed-zero "(atan -0.0 -1.0)"
+              "-3.141592653589793")
+(tl-test-eval tl-tower-rationalize-fraction "(rationalize 1/3 1/100)" "1/3")
+(tl-test-eval tl-tower-rationalize-integer "(rationalize 3 1)" "2")
+(tl-test-eval tl-tower-rationalize-infinities "(rationalize +inf.0 -inf.0)"
+              "+inf.0")
+(tl-test-eval tl-tower-rationalize-infinite-error "(rationalize 1 +inf.0)"
+              "0.0")
+(tl-test-eval tl-tower-gcd-inexact-contagion "(gcd 5.0 7)" "1.0")
+(tl-test-eval tl-tower-lcm-inexact-contagion "(lcm 32.0 -36)" "288.0")
+(tl-test-eval tl-tower-lcm-zero-inexact "(lcm 0 5.0)" "0.0")
+(tl-test-reject tl-tower-gcd-rejects-fraction "(gcd 1/2 1/3)" "integer")
+(tl-test-eval tl-tower-number-to-string-binary-float "(number->string 0.25 2)"
+              "0.01")
+(tl-test-eval tl-tower-number-to-string-hex-float "(number->string 0.1 16)"
+              "0.1999999999999a")
+(tl-test-eval tl-tower-number-to-string-special-radix
+              "(number->string +inf.0 16)" "+inf.0")
+(tl-test-eval tl-tower-string-to-exact-decimal "(string->number \"#e1.5\")"
+              "3/2")
+(tl-test-eval tl-tower-string-to-inexact-integer "(string->number \"#i10\")"
+              "10.0")
+(tl-test-eval tl-tower-string-to-hex-float "(string->number \"#x1.8\")" "1.5")
+(tl-test-eval tl-tower-string-to-polar-error "(string->number \"1@2\")"
+              "-0.4161468365471424+0.9092974268256817i")
+(tl-test-eval tl-tower-string-to-exact-special "(string->number \"#e+inf.0\")"
+              "False")
+(tl-test-eval tl-tower-string-rejects-bare-coefficient
+              "(string->number \"2i\")" "False")
+(tl-test-eval tl-tower-string-rejects-exponent-imaginary
+              "(string->number \"1e2i\")" "False")
+(tl-test-eval tl-tower-string-accepts-precision "(string->number \"1.0|53\")"
+              "1.0")
+(tl-test-eval tl-tower-exact-complex "(exact 1.0+0.0i)" "1")
+(tl-test-eval tl-tower-inexact-complex "(inexact 1+2i)" "1.0+2.0i")
+(tl-test-eval tl-tower-div0-inexact-zero "(div0 5 0.0)" "+inf.0")
+(tl-test-eval tl-tower-mod0-inexact-zero "(mod0 5 0.0)" "+nan.0")
+(tl-test-eval tl-tower-div-infinite "(div 5 +inf.0)" "0.0")
+(tl-test-eval tl-tower-mod-infinite "(mod 5 +inf.0)" "+nan.0")
+(tl-test-eval tl-tower-number-to-string-binary-fraction
+              "(number->string 0.25 2)" "0.01")
+(tl-test-eval tl-tower-number-to-string-base-three
+              "(number->string 0.5 3)"
+              "0.1111111111111111111111111111111112")
+(tl-test-eval tl-tower-number-to-string-base-three-roundtrip
+              "(= 0.5 (string->number (number->string 0.5 3) 3))"
+              "True")
+(tl-test-eval tl-tower-number-to-string-base-six-roundtrip
+              "(= 123.456 (string->number (number->string 123.456 6) 6))"
+              "True")
+;; In radix 19 and above `i' is a digit, so a trailing `i' is part of
+;; the real number rather than an imaginary suffix.
+(tl-test-eval tl-tower-string-to-number-i-digit "(string->number \"0.i\" 36)"
+              "0.5")
+(tl-test-eval tl-tower-string-to-number-i-digit-integer "(string->number \"2i\" 36)"
+              "90")
+;; The special values need a sign; an unsigned `inf.0' is not one.
+(tl-test-eval tl-tower-string-to-number-unsigned-inf
+              "(string->number \"inf.0\")" "False")
+(tl-test-eval tl-tower-string-to-number-inf-as-digits
+              "(string->number \"+inf.0\" 36)" "24171.0")
+(tl-test-eval tl-tower-number-to-string-subnormal "(number->string 5e-324)"
+              "5e-324")
+(tl-test-reject tl-tower-number-to-string-bad-radix
+                "(number->string 255 1)" "Radix")
+(tl-test-reject tl-tower-string-to-number-bad-radix
+                "(string->number \"10\" 1)" "Radix")
 
 ;;; Scheme-style variadic operators
 

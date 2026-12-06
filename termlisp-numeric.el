@@ -106,6 +106,43 @@ application.  A bigfloat cons is not a literal: the reader has no
 syntax for one, so `(float M E)' may remain an ordinary call."
   (and (consp x) (memq (car x) '(frac cplx))))
 
+(defun tl--nan-p (x)
+  "Return non-nil when X is a NaN."
+  (and (floatp x) (isnan x)))
+
+(defun tl--infinite-p (x)
+  "Return non-nil when X is positive or negative infinity."
+  (and (floatp x) (= (abs x) 1.0e+INF)))
+
+(defun tl--special-float-p (x)
+  "Return non-nil when X is an infinity or a NaN."
+  (or (tl--nan-p x) (tl--infinite-p x)))
+
+(defun tl--exact-zero-p (x)
+  "Return non-nil when X is exactly zero.
+Fractions are normalised, so a `frac' is zero exactly when its
+numerator is.  A complex is exactly zero when both parts are; a native
+double, however, is inexact even when its value is 0.0."
+  (cond ((integerp x) (zerop x))
+        ((tl-fraction-p x) (zerop (nth 1 x)))
+        ((tl-complex-p x) (and (tl--exact-zero-p (nth 1 x))
+                               (tl--exact-zero-p (nth 2 x))))
+        (t nil)))
+
+(defun tl--inexact-zero-p (x)
+  "Return non-nil when X is an inexact zero, 0.0 or -0.0 included."
+  (cond ((floatp x) (and (zerop x) (not (tl--special-float-p x))))
+        ((tl-bigfloat-p x) (zerop (nth 1 x)))
+        ((tl-complex-p x) (and (tl--inexact-zero-p (nth 1 x))
+                               (tl--inexact-zero-p (nth 2 x))))
+        (t nil)))
+
+(defun tl--complex-parts (x)
+  "Return X as a `(REAL . IMAGINARY)' pair, treating a real as `(x . 0)'."
+  (if (tl-complex-p x)
+      (cons (nth 1 x) (nth 2 x))
+    (cons x 0)))
+
 ;;;; Fractions
 
 (defun tl-fraction (n d)
@@ -134,10 +171,14 @@ operand or a zero D signals `termlisp-eval-error'."
 
 (defun tl-complex (re im)
   "Return the complex number with real part RE and imaginary part IM.
-An Elisp float part is converted to the Calc bigfloat of its exact
-value, so the result is a well-formed Calc value whatever the parts."
-  (tl-calc-pure nil
-    (math-normalize (list 'cplx (tl--to-calc re) (tl--to-calc im)))))
+An exact-zero imaginary part collapses to the real number RE, as R6RS
+requires.  If either part is inexact, both are made inexact, which is
+how the tower keeps a complex number's components at one exactness."
+  (cond
+   ((tl--exact-zero-p im) re)
+   ((or (tl-num-inexact-p re) (tl-num-inexact-p im))
+    (list 'cplx (tl-num-inexact re) (tl-num-inexact im)))
+   (t (list 'cplx re im))))
 
 (defun tl-complex-p (x)
   "Return non-nil when X is a complex number."
@@ -177,6 +218,24 @@ rendering is exact."
                       (t
                        (concat "0." (make-string (- (- e) n) ?0) digits))))))))
 
+(defun tl--double->string (x)
+  "Render the Elisp float X in R6RS external notation.
+The special values get the spellings the standard reserves for them
+(`+inf.0', `-inf.0', `+nan.0'); a finite value keeps the shortest
+round-tripping decimal Elisp prints, with the exponent's redundant
+sign and leading zeroes removed."
+  (cond
+   ((isnan x) "+nan.0")
+   ((= x 1.0e+INF) "+inf.0")
+   ((= x -1.0e+INF) "-inf.0")
+   (t
+    (let ((s (format "%s" x)))
+      (if (string-match "\\`\\(.*[0-9.]\\)[eE]\\([+-]?\\)0*\\([0-9]+\\)\\'" s)
+          (concat (match-string 1 s) "e"
+                  (if (equal (match-string 2 s) "-") "-" "")
+                  (match-string 3 s))
+        s)))))
+
 (defun tl-bigfloat (x prec)
   "Return X as a Calc bigfloat rounded to PREC significant digits.
 X may be an integer, an Elisp float, a fraction or a bigfloat.  The
@@ -187,6 +246,7 @@ fraction divides at PREC, so an inexact quotient is carried to PREC
 significant digits.  Normalisation strips trailing zeros, so a value
 representable in fewer digits keeps the short form.  A complex X, a
 non-finite float or a PREC below one signals `termlisp-eval-error'."
+  (tl-calc-ensure)
   (unless (and (integerp prec) (> prec 0))
     (signal 'termlisp-eval-error
             '("bigfloat precision must be a positive integer")))
@@ -218,6 +278,7 @@ non-finite float or a PREC below one signals `termlisp-eval-error'."
   "Return the exact value of the Elisp float X as a normalised bigfloat.
 Signal `termlisp-eval-error' when X is not finite.  Normalisation runs
 at a precision above any expansion, so it only strips trailing zeros."
+  (tl-calc-ensure)
   (cond ((= x 0.0) '(float 0 0))
         ((or (isnan x) (= (abs x) 1.0e+INF))
          (signal 'termlisp-eval-error
@@ -237,15 +298,20 @@ at a precision above any expansion, so it only strips trailing zeros."
 
 (defun tl--to-calc (x)
   "Return X in a representation Calc's arithmetic accepts.
-An Elisp float becomes the bigfloat of its exact value; integers,
-fractions, complex numbers and bigfloats pass through unchanged."
-  (if (floatp x) (tl--double->bigfloat x) x))
+An Elisp float becomes the bigfloat of its exact value; a complex
+number has both parts converted; integers, fractions and bigfloats
+pass through unchanged."
+  (cond ((floatp x) (tl--double->bigfloat x))
+        ((tl-complex-p x)
+         (list 'cplx (tl--to-calc (nth 1 x)) (tl--to-calc (nth 2 x))))
+        (t x)))
 
 (defun tl--bigfloat->exact (x)
   "Return the exact fraction equal to the bigfloat X.
 A bigfloat is a finite decimal, so M times ten to the EXPT is exactly
 M divided by ten to the -EXPT while EXPT is negative."
   (let ((m (nth 1 x)) (e (nth 2 x)))
+    (tl-calc-ensure)
     (math-normalize
      (if (>= e 0)
          (list 'frac (* m (expt 10 e)) 1)
@@ -263,6 +329,14 @@ rounds instead of comparing exactly (on Emacs 32, `math-equal' of
         (t x)))
 
 ;;;; Arithmetic: dispatch to Calc when a tower operand is involved
+;;
+;; A native double is not a Calc number, and the special IEEE values
+;; (`+inf.0', `-inf.0', `+nan.0') have no exact decimal expansion at
+;; all, so an operation that meets one takes the native path.  That is
+;; also the path that gives the R6RS answers `(+ 1/2 +inf.0)' and
+;; `(* 0.0 +nan.0)' want.  Exact operands keep the exact path; a
+;; complex number is folded over its real and imaginary parts instead
+;; of being handed to Calc as a whole.
 
 (defun tl--exact-op (calc-op native-op a b)
   "Apply CALC-OP to A and B when either is on the tower, else NATIVE-OP.
@@ -273,32 +347,221 @@ ordering is implied."
       (tl-calc-pure nil (funcall calc-op (tl--to-calc a) (tl--to-calc b)))
     (funcall native-op a b)))
 
+(defun tl--parts (x)
+  "Return X as a `(REAL . IMAGINARY)' pair, treating a real as `(x . 0)'."
+  (if (tl-complex-p x)
+      (cons (nth 1 x) (nth 2 x))
+    (cons x 0)))
+
+(defun tl--scalar-add (a b)
+  "Add the real numbers A and B.
+A special float takes the native IEEE path; exact and tower operands
+keep their representation."
+  (if (or (tl--special-float-p a) (tl--special-float-p b)
+          (floatp a) (floatp b))
+      (+ (tl--num->double a) (tl--num->double b))
+    (tl--exact-op #'math-add #'+ a b)))
+
+(defun tl--scalar-sub (a b)
+  "Subtract the real number B from the real number A."
+  (if (or (tl--special-float-p a) (tl--special-float-p b)
+          (floatp a) (floatp b))
+      (- (tl--num->double a) (tl--num->double b))
+    (tl--exact-op #'math-sub #'- a b)))
+
+(defun tl--scalar-mul (a b)
+  "Multiply the real numbers A and B.
+An exact zero wins over every value, NaN and infinity included, which
+is the R6RS rule for multiplication; an inexact zero does not."
+  (cond
+   ((or (tl--exact-zero-p a) (tl--exact-zero-p b)) 0)
+   ((or (tl--special-float-p a) (tl--special-float-p b)
+        (floatp a) (floatp b))
+    (* (tl--num->double a) (tl--num->double b)))
+   (t (tl--exact-op #'math-mul #'* a b))))
+
+(defun tl--scalar-div (a b)
+  "Divide the real number A by the real number B.
+An exact zero divisor is an error.  An exact zero numerator divided by
+a non-zero inexact value stays exact, as R6RS says.  A non-zero value
+divided by an inexact zero follows IEEE and answers an infinity, and
+0.0 divided by 0.0 answers a NaN."
+  (cond
+   ((tl--exact-zero-p b)
+    (signal 'termlisp-eval-error '("Division by zero")))
+   ((tl--exact-zero-p a) 0)
+   ((or (tl--special-float-p a) (tl--special-float-p b))
+    (/ (tl--num->double a) (tl--num->double b)))
+   ((and (floatp b) (zerop b))
+    (/ (tl--num->double a) b))
+   ((or (tl-bigfloat-p a) (tl-bigfloat-p b))
+    (tl-calc-pure nil (math-div (tl--to-calc a) (tl--to-calc b))))
+   ((or (floatp a) (floatp b))
+    (/ (tl--num->double a) (tl--num->double b)))
+   (t (tl-calc-pure nil (math-div (tl--to-calc a) (tl--to-calc b))))))
+
 (defun tl-num-add (a b)
   "Add A and B, exactly when either is exact, natively otherwise."
-  (tl--exact-op #'math-add #'+ a b))
+  (if (or (tl-complex-p a) (tl-complex-p b))
+      (let ((ap (tl--parts a)) (bp (tl--parts b)))
+        (tl-complex (tl--scalar-add (car ap) (car bp))
+                    (tl--scalar-add (cdr ap) (cdr bp))))
+    (tl--scalar-add a b)))
 
 (defun tl-num-sub (a b)
   "Subtract B from A, exactly when either is exact, natively otherwise."
-  (tl--exact-op #'math-sub #'- a b))
+  (if (or (tl-complex-p a) (tl-complex-p b))
+      (let ((ap (tl--parts a)) (bp (tl--parts b)))
+        (tl-complex (tl--scalar-sub (car ap) (car bp))
+                    (tl--scalar-sub (cdr ap) (cdr bp))))
+    (tl--scalar-sub a b)))
 
 (defun tl-num-mul (a b)
   "Multiply A and B, exactly when either is exact, natively otherwise."
-  (tl--exact-op #'math-mul #'* a b))
+  (if (or (tl-complex-p a) (tl-complex-p b))
+      (if (or (tl--exact-zero-p a) (tl--exact-zero-p b))
+          0
+        (let* ((ap (tl--parts a)) (bp (tl--parts b))
+               (ar (car ap)) (ai (cdr ap))
+               (br (car bp)) (bi (cdr bp)))
+          (tl-complex
+           (tl--scalar-sub (tl--scalar-mul ar br) (tl--scalar-mul ai bi))
+           (tl--scalar-add (tl--scalar-mul ar bi) (tl--scalar-mul ai br)))))
+    (tl--scalar-mul a b)))
 
 (defun tl-num-div (a b)
   "Divide A by B exactly, as a fraction.
 Used for the `Fraction'/`Complex' domains, where `/` is exact division.
 An inexact operand (bigfloat or double) carries the quotient at Calc's
-working precision (12 significant digits)."
-  (when (tl-num-zero-p b)
-    (signal 'termlisp-eval-error '("Division by zero")))
-  (tl-calc-pure nil (math-div (tl--to-calc a) (tl--to-calc b))))
+working precision (12 significant digits); a non-finite operand uses
+IEEE."
+  (if (or (tl-complex-p a) (tl-complex-p b))
+      (let* ((ap (tl--parts a)) (bp (tl--parts b))
+             (ar (car ap)) (ai (cdr ap))
+             (br (car bp)) (bi (cdr bp))
+             (den (tl--scalar-add (tl--scalar-mul br br)
+                                  (tl--scalar-mul bi bi))))
+        (when (tl--exact-zero-p den)
+          (signal 'termlisp-eval-error '("Division by zero")))
+        (tl-complex
+         (tl--scalar-div (tl--scalar-add (tl--scalar-mul ar br)
+                                         (tl--scalar-mul ai bi))
+                         den)
+         (tl--scalar-div (tl--scalar-sub (tl--scalar-mul ai br)
+                                         (tl--scalar-mul ar bi))
+                         den)))
+    (tl--scalar-div a b)))
 
 (defun tl-num-quo (a b)
   "Truncating integer quotient of A and B (Aldor `quo')."
-  (if (or (tl-exact-number-p a) (tl-exact-number-p b))
-      (tl-calc-pure nil (math-trunc (math-div (tl--to-calc a) (tl--to-calc b))))
-    (truncate a b)))
+  (when (tl--exact-zero-p b)
+    (signal 'termlisp-eval-error '("Division by zero")))
+  (cond
+   ((or (tl--special-float-p a) (tl--special-float-p b))
+    (cond ((or (tl--nan-p a) (tl--nan-p b)) (* a b))
+          ((tl--infinite-p b) (* (if (< (tl--num->double a) 0) -1.0 1.0)
+                                 (* 0.0 (tl--num->double b))))
+          (t (truncate (tl--num->double a) (tl--num->double b)))))
+   ((or (tl-exact-number-p a) (tl-exact-number-p b))
+    (tl-calc-pure nil (math-trunc (math-div (tl--to-calc a) (tl--to-calc b)))))
+   (t (truncate a b))))
+
+(defun tl--inexact-contagion (value a b)
+  "Return VALUE as inexact when either A or B is inexact."
+  (if (or (tl-num-inexact-p a) (tl-num-inexact-p b))
+      (tl-num-inexact value)
+    value))
+
+(defun tl--floor-div (a b)
+  "Return R6RS `div' of A and B: the quotient whose remainder is >= 0."
+  (when (tl--exact-zero-p b)
+    (signal 'termlisp-eval-error '("Division by zero")))
+  (cond
+   ((or (tl--nan-p a) (tl--nan-p b)) 0.0e+NaN)
+   ((tl--infinite-p b)
+    (/ (tl--num->double a) (tl--num->double b)))
+   ((tl--infinite-p a) a)
+   ((and (floatp b) (zerop b))
+    (/ (tl--num->double a) b))
+   (t
+    (let* ((q (tl-num-div a b))
+           (r (if (tl-num-less-p b 0) (tl-num-ceiling q) (tl-num-floor q))))
+      (tl--inexact-contagion r a b)))))
+
+(defun tl--floor-mod (a b)
+  "Return R6RS `mod' of A and B: the remainder in [0, |B|)."
+  (when (tl--exact-zero-p b)
+    (signal 'termlisp-eval-error '("Division by zero")))
+  (cond
+   ((or (tl--nan-p a) (tl--nan-p b) (tl--infinite-p a) (tl--infinite-p b))
+    0.0e+NaN)
+   ((and (floatp b) (zerop b)) 0.0e+NaN)
+   (t (tl-num-sub a (tl-num-mul b (tl--floor-div a b))))))
+
+(defun tl--div0 (a b)
+  "Return R6RS `div0' of A and B: the quotient nearest A/B."
+  (when (tl--exact-zero-p b)
+    (signal 'termlisp-eval-error '("Division by zero")))
+  (cond
+   ((or (tl--nan-p a) (tl--nan-p b)) 0.0e+NaN)
+   ((tl--infinite-p b)
+    (if (tl-num-less-p b 0) -1.0 1.0))
+   ((tl--infinite-p a) a)
+   ((and (floatp b) (zerop b))
+    (/ (tl--num->double a) b))
+   (t
+    (let* ((q (tl--inexact-contagion (tl-num-round (tl-num-div a b)) a b))
+           (r (tl-num-sub a (tl-num-mul b q)))
+           (half (tl-num-div (tl-num-magnitude b) 2))
+           (step (if (tl-num-less-p b 0) -1 1)))
+      (cond ((not (tl-num-less-p r half)) (tl-num-add q step))
+            ((tl-num-less-p r (tl-num-neg half)) (tl-num-sub q step))
+            (t q))))))
+
+(defun tl--mod0 (a b)
+  "Return R6RS `mod0' of A and B: the remainder nearest zero."
+  (when (tl--exact-zero-p b)
+    (signal 'termlisp-eval-error '("Division by zero")))
+  (cond
+   ((or (tl--nan-p a) (tl--nan-p b) (tl--infinite-p a) (tl--infinite-p b))
+    0.0e+NaN)
+   ((and (floatp b) (zerop b)) 0.0e+NaN)
+   (t (tl-num-sub a (tl-num-mul b (tl--div0 a b))))))
+
+(defun tl--integral-value (x name)
+  "Return X as an exact Elisp integer, or signal naming NAME.
+An inexact integer such as 5.0 is accepted, as R6RS's `gcd' and `lcm'
+require; a non-integral value is not."
+  (unless (tl-num-integer-p x)
+    (signal 'termlisp-type-error
+            (list (format "%s expects an integer, got %S" name x))))
+  (let ((e (tl-num-exact x)))
+    (cond ((integerp e) e)
+          ((and (tl-fraction-p e) (= (nth 2 e) 1)) (nth 1 e))
+          (t (signal 'termlisp-type-error
+                     (list (format "%s expects an integer, got %S" name x)))))))
+
+(defun tl-num-gcd2 (a b)
+  "Return the greatest common divisor of the integers A and B.
+The answer is inexact when either argument is, as R6RS specifies."
+  (let ((ia (tl--integral-value a 'gcd))
+        (ib (tl--integral-value b 'gcd)))
+    (let ((g (cl-gcd ia ib)))
+      (if (or (tl-num-inexact-p a) (tl-num-inexact-p b))
+          (float g)
+        g))))
+
+(defun tl-num-lcm2 (a b)
+  "Return the least common multiple of the integers A and B.
+Zero is absorbing, and the answer is inexact when either argument is."
+  (let ((ia (tl--integral-value a 'lcm))
+        (ib (tl--integral-value b 'lcm)))
+    (let ((r (if (or (zerop ia) (zerop ib))
+                 0
+               (abs (/ (* ia ib) (cl-gcd ia ib))))))
+      (if (or (tl-num-inexact-p a) (tl-num-inexact-p b))
+          (float r)
+        r))))
 
 (defun tl-num-zero-p (x)
   "Return non-nil when X is numerically zero."
@@ -316,9 +579,27 @@ tower operand sends both sides to Calc as exact fractions.  A complex
 operand has no order and signals `termlisp-eval-error'."
   (when (or (tl-complex-p a) (tl-complex-p b))
     (signal 'termlisp-eval-error '("Complex numbers have no order")))
-  (if (and (numberp a) (numberp b))
-      (< a b)
-    (tl-calc-pure nil (math-lessp (tl--to-exact a) (tl--to-exact b)))))
+  (cond
+   ((or (tl--nan-p a) (tl--nan-p b)) nil)
+   ((or (tl--special-float-p a) (tl--special-float-p b))
+    (< (tl--num->double a) (tl--num->double b)))
+   ((and (numberp a) (numberp b)) (< a b))
+   (t (tl-calc-pure nil (math-lessp (tl--to-exact a) (tl--to-exact b))))))
+
+(defun tl-num-less-equal-p (a b)
+  "Return non-nil when A is numerically less than or equal to B.
+A NaN operand makes every ordering comparison false, as IEEE and R6RS
+require."
+  (cond ((or (tl--nan-p a) (tl--nan-p b)) nil)
+        (t (or (tl-num-less-p a b) (tl-num-equal-p a b)))))
+
+(defun tl-num-greater-p (a b)
+  "Return non-nil when A is numerically greater than B."
+  (tl-num-less-p b a))
+
+(defun tl-num-greater-equal-p (a b)
+  "Return non-nil when A is numerically greater than or equal to B."
+  (tl-num-less-equal-p b a))
 
 ;;;; R6RS-style predicates
 
@@ -336,11 +617,12 @@ Every number is complex in the R6RS tower, reals included."
 
 (defun tl-num-real-p (x)
   "Return non-nil when X is a real number.
-A complex value is real exactly when its imaginary part is zero."
+A complex value is real exactly when its imaginary part is an exact
+zero, so `1+0i' is real but `1+0.0i' is not, as R6RS specifies."
   (cond ((numberp x) t)
         ((tl-fraction-p x) t)
         ((tl-bigfloat-p x) t)
-        ((tl-complex-p x) (tl-num-zero-p (nth 2 x)))
+        ((tl-complex-p x) (tl--exact-zero-p (nth 2 x)))
         (t nil)))
 
 (defun tl--finite-double-p (x)
@@ -366,7 +648,7 @@ is real but not rational."
         ((tl-bigfloat-p x) t)
         ((floatp x) (tl--finite-double-p x))
         ((tl-complex-p x)
-         (and (tl-num-zero-p (nth 2 x))
+         (and (tl--exact-zero-p (nth 2 x))
               (tl-num-rational-p (nth 1 x))))
         (t nil)))
 
@@ -378,7 +660,7 @@ An inexact real whose value is whole is an integer, as R6RS says."
         ((tl-bigfloat-p x) (tl--bigfloat-integer-p x))
         ((floatp x) (and (tl--finite-double-p x) (= x (truncate x))))
         ((tl-complex-p x)
-         (and (tl-num-zero-p (nth 2 x))
+         (and (tl--exact-zero-p (nth 2 x))
               (tl-num-integer-p (nth 1 x))))
         (t nil)))
 
@@ -396,6 +678,30 @@ parts are both exact."
 (defun tl-num-inexact-p (x)
   "Return non-nil when X is an inexact number."
   (and (tl-num-number-p x) (not (tl-num-exact-p x))))
+
+(defun tl-num-real-valued-p (x)
+  "Return non-nil when X has a real value.
+Unlike `real?', this accepts a complex whose imaginary part is an
+inexact zero, which is what R6RS's `real-valued?' asks."
+  (cond ((not (tl-num-number-p x)) nil)
+        ((tl-complex-p x) (tl-num-zero-p (nth 2 x)))
+        (t t)))
+
+(defun tl-num-rational-valued-p (x)
+  "Return non-nil when X has a rational value."
+  (cond ((not (tl-num-number-p x)) nil)
+        ((tl-complex-p x)
+         (and (tl-num-zero-p (nth 2 x))
+              (tl-num-rational-p (nth 1 x))))
+        (t (tl-num-rational-p x))))
+
+(defun tl-num-integer-valued-p (x)
+  "Return non-nil when X has an integer value."
+  (cond ((not (tl-num-number-p x)) nil)
+        ((tl-complex-p x)
+         (and (tl-num-zero-p (nth 2 x))
+              (tl-num-integer-p (nth 1 x))))
+        (t (tl-num-integer-p x))))
 
 ;;;; R6RS-style accessors and conversions
 
@@ -431,38 +737,192 @@ parts are both exact."
         (t (signal 'termlisp-type-error
                    (list (format "imag-part expects a number, got %S" x))))))
 
-(defun tl--real->string (x)
-  "Render the real number X in R6RS notation."
-  (cond ((integerp x) (number-to-string x))
-        ((tl-fraction-p x) (format "%d/%d" (nth 1 x) (nth 2 x)))
-        ((tl-bigfloat-p x) (tl-bigfloat->string x))
-        ((floatp x) (format "%s" x))
+(defun tl--power-of-two-radix-p (radix)
+  "Return non-nil when RADIX is a power of two."
+  (let ((r radix))
+    (while (and (> r 1) (zerop (mod r 2)))
+      (setq r (/ r 2)))
+    (= r 1)))
+
+(defun tl--fraction->positional (n d radix)
+  "Render the non-negative fraction N/D positionally in RADIX.
+The expansion must terminate, which holds for the dyadic values of
+every IEEE double in a power-of-two radix."
+  (unless (and (integerp radix) (>= radix 2) (<= radix 36))
+    (signal 'termlisp-eval-error
+            (list (format "Radix must be an integer from 2 to 36, got %S"
+                          radix))))
+  (let ((int (/ n d))
+        (rem (mod n d))
+        (digits nil))
+    (while (> rem 0)
+      (setq rem (* rem radix))
+      (push (/ rem d) digits)
+      (setq rem (mod rem d)))
+    (concat (tl--int->radix int radix)
+            "."
+            (if digits
+                (apply #'string
+                       (mapcar (lambda (digit) (aref tl--radix-digits digit))
+                               (nreverse digits)))
+              "0"))))
+
+(defun tl--bit-length (n)
+  "Return the number of bits in the non-negative integer N."
+  (let ((len 0))
+    (while (> n 0)
+      (setq n (ash n -1)
+            len (1+ len)))
+    len))
+
+(defun tl--round-quotient (num den)
+  "Return NUM/DEN rounded to the nearest integer, breaking ties upward.
+Chez rounds a half-integer grid point up when it prints an inexact
+number, so the generator follows the same rule."
+  (let* ((q (/ num den))
+         (r (- num (* q den))))
+    (if (>= (* 2 r) den) (1+ q) q)))
+
+(defun tl--significand-even-p (n len subnormal)
+  "Return non-nil when the double represented by N of LEN bits is even.
+SUBNORMAL says the value has no implicit leading bit."
+  (if subnormal
+      (zerop (logand n 1))
+    (let ((shift (- 53 len)))
+      (or (> shift 0)
+          (zerop (logand n 1))))))
+
+(defun tl--diff-within-half-p (diff pow d s even)
+  "Return non-nil when DIFF/(POW*D) rounds to the same double as 2^S.
+DIFF is the distance from the candidate value to the exact one, POW is
+the radix to the digit count, and S is the binary exponent of half the
+spacing.  A value exactly at the midpoint still rounds back when the
+double's significand is EVEN."
+  (if (>= s 0)
+      (let ((rhs (* pow d (expt 2 s))))
+        (or (< diff rhs) (and (= diff rhs) even)))
+    (let ((lhs (* diff (expt 2 (- s))))
+          (rhs (* pow d)))
+      (or (< lhs rhs) (and (= lhs rhs) even)))))
+
+(defun tl--fraction->shortest-positional (n d radix)
+  "Render positive N/D in RADIX with the fewest fractional digits.
+N/D is the exact value of a double, so D is a power of two.  A digit
+count round-trips when the nearest RADIX-ary value of that length falls
+inside the double's rounding interval; the search stops at the first
+such count."
+  (let* ((kbits (1- (tl--bit-length d)))
+         (len (tl--bit-length n))
+         (e (- len 1 kbits))
+         (sub (< e -1022))
+         (up (if sub -1074 (- e 52)))
+         (even (tl--significand-even-p n len sub))
+         (k 0)
+         (pow 1)
+         (scaled n)
+         (found nil)
+         (m 0))
+    (while (and (not found) (<= k 1200))
+      (setq m (tl--round-quotient scaled d))
+      (let ((diff (abs (- (* m d) scaled))))
+        (if (zerop diff)
+            (setq found t)
+          (let ((higher (> (* m d) scaled)))
+            (when (tl--diff-within-half-p
+                   diff pow d
+                   (cond (sub -1075)
+                         ((and (= n 1) (> e -1022) (not higher)) (- up 2))
+                         (t (- up 1)))
+                   even)
+              (setq found t)))))
+      (unless found
+        (setq pow (* pow radix)
+              scaled (* scaled radix)
+              k (1+ k))))
+    (cons k m)))
+
+(defun tl--positional-string (m k radix)
+  "Render M/RADIX^K positionally, with K fractional digits."
+  (let* ((digits (tl--int->radix m radix))
+         (len (length digits)))
+    (if (zerop k)
+        (concat digits ".0")
+      (if (> len k)
+          (concat (substring digits 0 (- len k)) "."
+                  (substring digits (- len k)))
+        (concat "0." (make-string (- k len) ?0) digits)))))
+
+(defun tl--double->radix (x radix)
+  "Render the finite double X in base RADIX.
+Base ten keeps the shortest round-tripping spelling; a power-of-two
+base spells the double's exact expansion, which is finite because every
+double is a dyadic rational.  Any other base uses the shortest
+expansion that reads back as X.  An integral value carries a trailing
+`.0', as Scheme's external notation requires."
+  (cond ((or (isnan x) (= (abs x) 1.0e+INF)) (tl--double->string x))
+        ((= radix 10) (tl--double->string x))
+        ((tl--negative-zero-p x) "-0.0")
+        ((zerop x) "0.0")
+        (t
+         (let* ((f (tl--bigfloat->exact (tl--double->bigfloat x)))
+                (n (if (integerp f) f (nth 1 f)))
+                (d (if (integerp f) 1 (nth 2 f)))
+                (neg (< n 0))
+                (n (abs n))
+                (body (if (tl--power-of-two-radix-p radix)
+                          (tl--fraction->positional n d radix)
+                        (let ((km (tl--fraction->shortest-positional n d radix)))
+                          (tl--positional-string (cdr km) (car km) radix)))))
+           (concat (if neg "-" "") body)))))
+
+(defun tl--real->string (x &optional radix)
+  "Render the real number X in R6RS notation, optionally in base RADIX."
+  (setq radix (or radix 10))
+  (cond ((integerp x) (tl--int->radix x radix))
+        ((tl-fraction-p x)
+         (if (= radix 10)
+             (format "%d/%d" (nth 1 x) (nth 2 x))
+           (concat (tl--int->radix (nth 1 x) radix)
+                   "/" (tl--int->radix (nth 2 x) radix))))
+        ((tl-bigfloat-p x)
+         ;; A bigfloat is a decimal value; base ten is its own spelling.
+         (tl-bigfloat->string x))
+        ((floatp x) (tl--double->radix x radix))
         (t (format "%S" x))))
 
-(defun tl-complex->string (x)
-  "Render the complex number X in R6RS notation.
+(defun tl--imag-suffix (s)
+  "Turn the rendered imaginary part S into the `+2i'/`-2i' suffix."
+  (cond ((equal s "1") "+i")
+        ((equal s "-1") "-i")
+        ((or (string-prefix-p "+" s) (string-prefix-p "-" s))
+         (concat s "i"))
+        (t (concat "+" s "i"))))
+
+(defun tl-complex->string (x &optional radix)
+  "Render the complex number X in R6RS notation, optionally in base RADIX.
 A non-zero imaginary part is written with `i', a unit part as `+i' or
-`-i', and a zero imaginary part leaves the real value alone."
+`-i', and an exact-zero imaginary part leaves the real value alone."
+  (setq radix (or radix 10))
   (let ((re (nth 1 x))
         (im (nth 2 x)))
     (cond
-     ((tl-num-zero-p im) (tl--real->string re))
-     ((tl-num-zero-p re)
-      (let ((s (tl--real->string im)))
+     ((tl--exact-zero-p im) (tl--real->string re radix))
+     ((tl--exact-zero-p re)
+      (let ((s (tl--real->string im radix)))
         (cond ((equal s "1") "+i")
               ((equal s "-1") "-i")
-              ((string-prefix-p "-" s) (concat s "i"))
-              (t (concat "+" s "i")))))
+              ((string-prefix-p "-" s) (concat "0" s "i"))
+              (t (concat "0+" s "i")))))
      (t
-      (let ((s (tl--real->string im)))
-        (concat (tl--real->string re)
-                (cond ((equal s "1") "+i")
-                      ((equal s "-1") "-i")
-                      ((string-prefix-p "-" s) (concat s "i"))
-                      (t (concat "+" s "i")))))))))
+      (concat (tl--real->string re radix)
+              (tl--imag-suffix (tl--real->string im radix)))))))
 
 (add-to-list 'tl-value-printers (cons #'tl-fraction-p #'tl--real->string))
 (add-to-list 'tl-value-printers (cons #'tl-complex-p #'tl-complex->string))
+;; Native doubles render in R6RS notation too: Elisp's own `%s' spells
+;; the special values `1.0e+INF' and `0.0e+NaN', with exponent forms the
+;; standard grammar does not accept.
+(add-to-list 'tl-value-printers (cons #'floatp #'tl--double->string))
 
 (defun tl--rational-components (x)
   "Return the numerator and denominator of the real number X.
@@ -487,7 +947,7 @@ integers and the denominator positive."
 (defun tl-num-numerator (x)
   "Return the numerator of the rational number X.
 The result is inexact when X is inexact, as R6RS specifies."
-  (when (and (tl-complex-p x) (not (tl-num-zero-p (nth 2 x))))
+  (when (and (tl-complex-p x) (not (tl--exact-zero-p (nth 2 x))))
     (signal 'termlisp-eval-error
             (list (format "numerator expects a real number, got %S" x))))
   (let* ((x (if (tl-complex-p x) (nth 1 x) x))
@@ -498,7 +958,7 @@ The result is inexact when X is inexact, as R6RS specifies."
 (defun tl-num-denominator (x)
   "Return the denominator of the rational number X.
 The result is inexact when X is inexact, as R6RS specifies."
-  (when (and (tl-complex-p x) (not (tl-num-zero-p (nth 2 x))))
+  (when (and (tl-complex-p x) (not (tl--exact-zero-p (nth 2 x))))
     (signal 'termlisp-eval-error
             (list (format "denominator expects a real number, got %S" x))))
   (let* ((x (if (tl-complex-p x) (nth 1 x) x))
@@ -508,23 +968,181 @@ The result is inexact when X is inexact, as R6RS specifies."
 
 (defun tl-num-magnitude (x)
   "Return the magnitude (absolute value) of the number X."
-  (cond ((tl-complex-p x) (tl-calc-pure nil (math-abs x)))
-        ((tl-fraction-p x) (tl-calc-pure nil (math-abs x)))
-        ((tl-bigfloat-p x) (tl-calc-pure nil (math-abs x)))
-        ((numberp x) (abs x))
-        (t (signal 'termlisp-type-error
-                   (list (format "magnitude expects a number, got %S" x))))))
+  (cond
+   ((tl-complex-p x)
+    ;; The magnitude of a complex is the square root of the sum of the
+    ;; squared parts, so an exact Pythagorean triple stays exact and any
+    ;; other value follows `sqrt's exactness rule.
+    (tl-num-sqrt (tl-num-add (tl-num-mul (nth 1 x) (nth 1 x))
+                             (tl-num-mul (nth 2 x) (nth 2 x)))))
+   ((tl--special-float-p x) (abs x))
+   ((tl-fraction-p x) (tl-calc-pure nil (math-abs x)))
+   ((tl-bigfloat-p x) (tl-calc-pure nil (math-abs x)))
+   ((numberp x) (abs x))
+   (t (signal 'termlisp-type-error
+              (list (format "magnitude expects a number, got %S" x))))))
+
+(defun tl--negative-zero-p (x)
+  "Return non-nil when X is a native double with the sign bit set.
+`-0.0' compares equal to `0.0', so the sign has to be read off the
+printed form."
+  (and (floatp x) (zerop x) (string-prefix-p "-" (format "%s" x))))
 
 (defun tl-num-angle (x)
   "Return the angle of the number X in radians."
   (cond ((tl-complex-p x)
          (atan (tl--num->double (nth 2 x))
                (tl--num->double (nth 1 x))))
+        ((tl--exact-zero-p x)
+         (signal 'termlisp-eval-error '("angle is undefined for exact zero")))
         ((tl-num-real-p x)
-         (let ((d (tl--num->double x)))
-           (if (< d 0) (atan 0.0 -1.0) (atan 0.0 1.0))))
+         (cond ((tl--nan-p x) x)
+               ((and (tl--infinite-p x) (< x 0)) (atan 0.0 -1.0))
+               ((and (tl--infinite-p x) (> x 0)) 0)
+               ((tl--negative-zero-p x) (atan 0.0 -1.0))
+               ((< (tl--num->double x) 0) (atan 0.0 -1.0))
+               (t 0)))
         (t (signal 'termlisp-type-error
                    (list (format "angle expects a number, got %S" x))))))
+
+(defun tl--real-sinh (x) (/ (- (exp x) (exp (- x))) 2.0))
+(defun tl--real-cosh (x) (/ (+ (exp x) (exp (- x))) 2.0))
+
+(defun tl-num-exp (x)
+  "Return e raised to the power X.
+An exact zero answers the exact one; a complex argument follows
+Euler's formula and every other case is the inexact exponential."
+  (cond
+   ((tl-complex-p x)
+    (let* ((a (tl--num->double (nth 1 x)))
+           (b (tl--num->double (nth 2 x)))
+           (r (exp a)))
+      (tl-complex (* r (cos b)) (* r (sin b)))))
+   ((tl--exact-zero-p x) 1)
+   ((tl-num-exact-p x) (exp (tl--num->double x)))
+   (t (exp x))))
+
+(defun tl-num-log (x)
+  "Return the natural logarithm of X.
+The principal value is complex for a negative or complex argument; an
+exact one answers the exact zero, and a zero is a domain error."
+  (cond
+   ((tl-complex-p x)
+    (let* ((re (tl--num->double (nth 1 x)))
+           (im (tl--num->double (nth 2 x)))
+           (mag (sqrt (+ (* re re) (* im im)))))
+      (tl-complex (log mag) (atan im re))))
+   ((tl--exact-zero-p x)
+    (signal 'termlisp-eval-error '("log is undefined for zero")))
+   ((and (tl-num-exact-p x) (tl-num-equal-p x 1)) 0)
+   ((and (numberp x) (zerop x)) (log x))
+   ((tl--nan-p x) x)
+   ((and (numberp x) (tl--infinite-p x) (< x 0))
+    (tl-complex (log (- x)) (atan 0.0 -1.0)))
+   ((and (numberp x) (tl--infinite-p x)) x)
+   ((tl-num-less-p x 0)
+    (tl-complex (log (- (tl--num->double x))) (atan 0.0 -1.0)))
+   (t (log (tl--num->double x)))))
+
+(defun tl-num-sin (x)
+  "Return the sine of X, exact at an exact zero."
+  (cond
+   ((tl-complex-p x)
+    (let ((a (tl--num->double (nth 1 x)))
+          (b (tl--num->double (nth 2 x))))
+      (tl-complex (* (sin a) (tl--real-cosh b))
+                  (* (cos a) (tl--real-sinh b)))))
+   ((tl--exact-zero-p x) 0)
+   (t (sin (tl--num->double x)))))
+
+(defun tl-num-cos (x)
+  "Return the cosine of X, exact one at an exact zero."
+  (cond
+   ((tl-complex-p x)
+    (let ((a (tl--num->double (nth 1 x)))
+          (b (tl--num->double (nth 2 x))))
+      (tl-complex (* (cos a) (tl--real-cosh b))
+                  (- (* (sin a) (tl--real-sinh b))))))
+   ((tl--exact-zero-p x) 1)
+   (t (cos (tl--num->double x)))))
+
+(defun tl-num-tan (x)
+  "Return the tangent of X, exact zero at an exact zero."
+  (cond
+   ((tl-complex-p x) (tl-num-div (tl-num-sin x) (tl-num-cos x)))
+   ((tl--exact-zero-p x) 0)
+   (t (tan (tl--num->double x)))))
+
+(defun tl--principal-pi () (atan 0.0 -1.0))
+
+(defun tl-num-asin (x)
+  "Return the principal arcsine of X."
+  (cond
+   ((tl-complex-p x)
+    (let* ((iz (tl-complex (- (nth 2 x)) (nth 1 x)))
+           (s (tl-num-sqrt (tl-num-sub 1 (tl-num-mul x x))))
+           (l (tl-num-log (tl-num-add iz s))))
+      ;; -i * L is (imag L, -real L).
+      (tl-complex (tl-num-imag-part l) (tl-num-neg (tl-num-real-part l)))))
+   ((tl--exact-zero-p x) 0)
+   ((and (numberp x) (tl--nan-p x)) x)
+   ((and (numberp x) (tl--infinite-p x))
+    (tl-complex (if (> x 0) (/ (tl--principal-pi) 2)
+                    (- (/ (tl--principal-pi) 2)))
+                (if (> x 0) (- x) (- x))))
+   ((and (tl-num-real-p x) (<= (abs (tl--num->double x)) 1.0))
+    (asin (tl--num->double x)))
+   (t
+    (let* ((d (tl--num->double x))
+           (a (abs d))
+           (r (log (+ a (sqrt (- (* a a) 1.0)))))
+           (half (/ (tl--principal-pi) 2)))
+      (if (> d 0)
+          (tl-complex half (- r))
+        (tl-complex (- half) r))))))
+
+(defun tl-num-acos (x)
+  "Return the principal arccosine of X."
+  (cond
+   ((and (tl-num-exact-p x) (tl-num-equal-p x 1)) 0)
+   ((tl-complex-p x)
+    (tl-num-sub (/ (tl--principal-pi) 2) (tl-num-asin x)))
+   ((and (numberp x) (tl--nan-p x)) x)
+   ((and (numberp x) (tl--infinite-p x))
+    (tl-complex 0.0 (- x)))
+   ((< (tl--num->double x) -1.0)
+    (let* ((a (- (tl--num->double x)))
+           (r (log (+ a (sqrt (- (* a a) 1.0))))))
+      (tl-complex (tl--principal-pi) (- r))))
+   ((> (tl--num->double x) 1.0)
+    (let* ((a (tl--num->double x))
+           (r (log (+ a (sqrt (- (* a a) 1.0))))))
+      (tl-complex 0.0 r)))
+   (t (acos (tl--num->double x)))))
+
+(defun tl-num-atan (y &optional x)
+  "Return the principal arctangent of Y, or of Y/X with two arguments."
+  (if (null x)
+      (cond
+       ((tl-complex-p y)
+        (let* ((iy (tl-complex (- (nth 2 y)) (nth 1 y)))
+               (l1 (tl-num-log (tl-num-sub 1 iy)))
+               (l2 (tl-num-log (tl-num-add 1 iy)))
+               (d (tl-num-sub l1 l2)))
+          ;; (i/2) * D is (-imag D / 2, real D / 2).
+          (tl-complex (/ (tl-num-neg (tl-num-imag-part d)) 2)
+                      (/ (tl-num-real-part d) 2))))
+       ((tl--exact-zero-p y) 0)
+       ((and (numberp y) (tl--nan-p y)) y)
+       (t (atan (tl--num->double y))))
+    (cond
+     ((or (tl-complex-p y) (tl-complex-p x))
+      (signal 'termlisp-eval-error
+              '("atan with two arguments requires real numbers")))
+     ((or (and (numberp y) (tl--nan-p y)) (and (numberp x) (tl--nan-p x)))
+      0.0e+NaN)
+     (t (atan (tl--num->double y) (tl--num->double x))))))
+
 
 (defun tl-num-exact (x)
   "Return X as an exact number.
@@ -555,18 +1173,27 @@ converts both parts."
                    (list (format "inexact expects a number, got %S" x))))))
 
 (defun tl-num-make-polar (mag ang)
-  "Return the complex number with magnitude MAG and angle ANG."
-  (let* ((m (tl--num->double mag))
-         (a (tl--num->double ang))
-         (re (* m (cos a)))
-         (im (* m (sin a))))
-    (if (zerop im) re (tl-complex re im))))
+  "Return the complex number with magnitude MAG and angle ANG.
+An exact-zero angle leaves the magnitude alone, and an exact-zero
+magnitude is zero whatever the angle; every other case is the principal
+value `MAG * (cos ANG + i sin ANG)' computed as IEEE doubles."
+  (cond
+   ((tl--exact-zero-p ang) mag)
+   ((tl--exact-zero-p mag) mag)
+   (t
+    (let* ((m (tl--num->double mag))
+           (a (tl--num->double ang))
+           (re (* m (cos a)))
+           (im (* m (sin a))))
+      (tl-complex re im)))))
 
 ;;;; R6RS-style arithmetic helpers
 
 (defun tl-num-neg (x)
   "Return the negation of X."
-  (cond ((tl-exact-number-p x)
+  (cond ((tl-complex-p x)
+         (tl-complex (tl-num-neg (nth 1 x)) (tl-num-neg (nth 2 x))))
+        ((tl-exact-number-p x)
          (tl-calc-pure nil (math-neg (tl--to-calc x))))
         ((numberp x) (- x))
         (t (signal 'termlisp-type-error
@@ -575,7 +1202,8 @@ converts both parts."
 (defun tl-num-equal-p (a b)
   "Return non-nil when A and B are numerically equal.
 The comparison crosses integer, fraction, double, bigfloat and complex
-representations by value, so 1 and 1.0 are equal."
+representations by value, so 1 and 1.0 are equal.  A NaN is equal to
+nothing, itself included."
   (when (or (not (tl-num-number-p a)) (not (tl-num-number-p b)))
     (signal 'termlisp-type-error
             (list (format "Numeric equality expects numbers, got %S and %S"
@@ -584,58 +1212,212 @@ representations by value, so 1 and 1.0 are equal."
    ((or (tl-complex-p a) (tl-complex-p b))
     (and (tl-num-equal-p (tl-num-real-part a) (tl-num-real-part b))
          (tl-num-equal-p (tl-num-imag-part a) (tl-num-imag-part b))))
+   ((or (tl--nan-p a) (tl--nan-p b)) nil)
    ((and (numberp a) (numberp b)) (= a b))
+   ((or (tl--special-float-p a) (tl--special-float-p b))
+    (= (tl--num->double a) (tl--num->double b)))
    (t (tl-calc-pure nil
         (math-equal (tl--num->exact a) (tl--num->exact b))))))
 
+(defun tl--float-integral (n x)
+  "Return integer N as a double, keeping X's sign for a zero result.
+R6RS gives an inexact value to an inexact argument, and a negative input
+that rounds to zero yields `-0.0'."
+  (let ((v (float n)))
+    (if (and (zerop v) (< x 0.0)) -0.0 v)))
+
 (defun tl-num-floor (x)
-  "Return the largest integer no greater than X."
+  "Return the largest integer no greater than X.
+An inexact argument yields an inexact result, as R6RS requires."
   (cond ((integerp x) x)
-        ((floatp x) (floor x))
+        ((and (floatp x) (or (tl--special-float-p x) (zerop x))) x)
+        ((floatp x) (tl--float-integral (floor x) x))
         ((tl-fraction-p x) (tl-calc-pure nil (math-floor x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-floor x)))
         (t (signal 'termlisp-type-error
                    (list (format "floor expects a real number, got %S" x))))))
 
 (defun tl-num-ceiling (x)
-  "Return the smallest integer no less than X."
+  "Return the smallest integer no less than X.
+An inexact argument yields an inexact result, as R6RS requires."
   (cond ((integerp x) x)
-        ((floatp x) (ceiling x))
+        ((and (floatp x) (or (tl--special-float-p x) (zerop x))) x)
+        ((floatp x) (tl--float-integral (ceiling x) x))
         ((tl-fraction-p x) (tl-calc-pure nil (math-ceiling x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-ceiling x)))
         (t (signal 'termlisp-type-error
                    (list (format "ceiling expects a real number, got %S" x))))))
 
 (defun tl-num-truncate (x)
-  "Return X truncated toward zero."
+  "Return X truncated toward zero.
+An inexact argument yields an inexact result, as R6RS requires."
   (cond ((integerp x) x)
-        ((floatp x) (truncate x))
+        ((and (floatp x) (or (tl--special-float-p x) (zerop x))) x)
+        ((floatp x) (tl--float-integral (truncate x) x))
         ((tl-fraction-p x) (tl-calc-pure nil (math-trunc x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-trunc x)))
         (t (signal 'termlisp-type-error
                    (list (format "truncate expects a real number, got %S" x))))))
 
+(defun tl--round-fraction (n d)
+  "Round the exact fraction N/D to the nearest integer, halves to even."
+  (let* ((q (floor n d))
+         (r (- n (* q d)))
+         (twice (* 2 r)))
+    (cond ((< twice d) q)
+          ((> twice d) (1+ q))
+          ((zerop (mod q 2)) q)
+          (t (1+ q)))))
+
 (defun tl-num-round (x)
-  "Return X rounded to the nearest integer, halves to even."
+  "Return X rounded to the nearest integer, halves to even.
+An inexact argument yields an inexact result, as R6RS requires."
   (cond ((integerp x) x)
-        ((floatp x) (round x))
-        ((tl-fraction-p x) (tl-calc-pure nil (math-round x)))
+        ((and (floatp x) (or (tl--special-float-p x) (zerop x))) x)
+        ((floatp x) (tl--float-integral (round x) x))
+        ((tl-fraction-p x) (tl--round-fraction (nth 1 x) (nth 2 x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-round x)))
         (t (signal 'termlisp-type-error
                    (list (format "round expects a real number, got %S" x))))))
+
+(defun tl--integer-sqrt (n)
+  "Return the integer square root of the non-negative integer N."
+  (if (< n 2)
+      n
+    (let ((x n) (y (/ (+ n 1) 2)))
+      (while (< y x)
+        (setq x y y (/ (+ x (/ n x)) 2)))
+      x)))
+
+(defun tl--exact-sqrt (x)
+  "Return the exact square root of the non-negative exact number X, or nil."
+  (let* ((n (if (integerp x) x (nth 1 x)))
+         (d (if (integerp x) 1 (nth 2 x)))
+         (sn (tl--integer-sqrt n))
+         (sd (tl--integer-sqrt d)))
+    (when (and (= (* sn sn) n) (= (* sd sd) d))
+      (tl-fraction sn sd))))
+
+(defun tl--special-complex-p (x)
+  "Return non-nil when X is a complex number with a non-finite part."
+  (and (tl-complex-p x)
+       (or (tl--special-float-p (nth 1 x))
+           (tl--special-float-p (nth 2 x)))))
+
+(defun tl--complex-power (a b)
+  "Compute the principal value of real A raised to real B as a complex."
+  (let* ((da (tl--num->double a))
+         (db (tl--num->double b))
+         (r (expt (abs da) db))
+         (theta (* db (atan 0.0 -1.0))))
+    (tl-complex (* r (cos theta)) (* r (sin theta)))))
+
+(defun tl--exact-complex-sqrt (re im)
+  "Return the exact square root of RE+IMi, or nil when it is irrational."
+  (let* ((sum (tl-num-add (tl-num-mul re re) (tl-num-mul im im)))
+         (r (tl--exact-sqrt sum)))
+    (when r
+      (let ((sr (tl--exact-sqrt (tl-num-div (tl-num-add r re) 2)))
+            (si (tl--exact-sqrt (tl-num-div (tl-num-sub r re) 2))))
+        (when (and sr si)
+          (tl-complex sr (if (tl-num-less-p im 0) (tl-num-neg si) si)))))))
+
+(defun tl--complex-sqrt (re im)
+  "Return the principal square root of the inexact complex RE+IMi."
+  (let* ((dr (tl--num->double re))
+         (di (tl--num->double im))
+         (r (sqrt (+ (* dr dr) (* di di))))
+         (sr (sqrt (/ (+ r dr) 2.0)))
+         (si (sqrt (/ (- r dr) 2.0))))
+    (tl-complex sr (if (< di 0) (- si) si))))
+
+(defun tl-num-sqrt (x)
+  "Return the principal square root of the number X.
+An exact square stays exact, a negative argument answers the principal
+complex root, and the IEEE special values follow the standard: the root
+of `+inf.0' is itself and the root of `-inf.0' is `0.0+inf.0i'."
+  (cond
+   ((tl-complex-p x)
+    (let ((re (nth 1 x)) (im (nth 2 x)))
+      (cond
+       ((tl--exact-zero-p im) (tl-num-sqrt re))
+       ((and (tl-num-exact-p re) (tl-num-exact-p im))
+        (or (tl--exact-complex-sqrt re im)
+            (tl--complex-sqrt re im)))
+       (t (tl--complex-sqrt re im)))))
+   ((tl--nan-p x) x)
+   ((tl--infinite-p x)
+    (if (> x 0) x (tl-complex 0.0 (- x))))
+   ((and (floatp x) (zerop x)) x)
+   ((tl--exact-zero-p x) x)
+   ((and (tl-num-exact-p x) (not (tl-num-less-p x 0)))
+    (or (tl--exact-sqrt x) (sqrt (tl--num->double x))))
+   ((and (tl-num-exact-p x) (tl-num-less-p x 0))
+    (let* ((pos (tl-num-neg x))
+           (exact (tl--exact-sqrt pos)))
+      (if exact
+          (tl-complex 0 exact)
+        (tl-complex 0.0 (sqrt (tl--num->double pos))))))
+   ((tl-num-less-p x 0)
+    (tl-complex 0.0 (sqrt (- (tl--num->double x)))))
+   (t (sqrt (tl--num->double x)))))
+
+(defun tl--real-expt (a b)
+  "Return real A raised to real B, keeping exactness where R6RS does."
+  (let ((da (tl--num->double a))
+        (db (tl--num->double b))
+        (half (list 'frac 1 2)))
+    (cond
+     ;; One is its own power whatever the exponent does, and the answer
+     ;; keeps the base's exactness.
+     ((tl-num-equal-p a 1) (if (tl-num-exact-p a) 1 1.0))
+     ;; Zero times a NaN is a NaN, but zero to a positive power is the
+     ;; zero itself (exact zero stays exact).  An exact zero raised to a
+     ;; negative power is the division-by-zero the standard forbids.
+     ((tl--exact-zero-p a)
+      (cond ((tl--nan-p b) (* a b))
+            ((tl-num-less-p b 0)
+             (signal 'termlisp-eval-error '("Division by zero")))
+            (t a)))
+     ((and (numberp a) (zerop a))
+      (cond ((tl--nan-p b) 0.0e+NaN)
+            (t (expt da db))))
+     ;; Half powers are square roots, exact or not.
+     ((and (tl-num-exact-p b) (equal b half)) (tl-num-sqrt a))
+     ((and (tl-num-inexact-p b) (= db 0.5)) (tl-num-inexact (tl-num-sqrt a)))
+     ((and (< da 0) (not (tl-num-integer-p b)))
+      (tl--complex-power a b))
+     (t (expt da db)))))
 
 (defun tl-num-expt (a b)
   "Return A raised to the power B.
 A non-negative integer exponent stays exact and native; any other
 combination that needs the tower goes through Calc, so a negative
-exponent of an exact integer is an exact fraction."
-  (cond ((and (integerp a) (integerp b))
-         (if (>= b 0)
-             (expt a b)
-           (tl-calc-pure nil (math-pow a b))))
-        ((and (numberp a) (numberp b) (or (floatp a) (floatp b)))
-         (expt a b))
-        (t (tl-calc-pure nil (math-pow (tl--to-calc a) (tl--to-calc b))))))
+exponent of an exact integer is an exact fraction.  Special values
+follow the IEEE rules R6RS adopts, and a fractional power of a negative
+real answers the principal complex value."
+  (cond
+   ((tl--exact-zero-p b) 1)
+   ((and (tl--inexact-zero-p b) (tl-num-number-p b)) 1.0)
+   ((or (tl-complex-p a) (tl-complex-p b))
+    (if (or (tl--special-complex-p a) (tl--special-complex-p b))
+        (tl-complex 0.0e+NaN 0.0e+NaN)
+      (tl-calc-pure nil (math-pow (tl--to-calc a) (tl--to-calc b)))))
+   ((and (tl-num-integer-p b) (not (tl-num-exact-p b)))
+    (tl--real-expt a b))
+   ((and (tl-num-integer-p b) (tl-num-exact-p b))
+    (let ((n (tl--integer-value b 'expt)))
+      (cond
+       ((and (tl-num-exact-p a) (>= n 0))
+        (if (integerp a)
+            (expt a n)
+          (tl-calc-pure nil (math-pow (tl--to-calc a) n))))
+       ((and (tl-num-exact-p a) (< n 0))
+        (when (tl--exact-zero-p a)
+          (signal 'termlisp-eval-error '("Division by zero")))
+        (tl-calc-pure nil (math-pow (tl--to-calc a) n)))
+       (t (tl--real-expt a b)))))
+   (t (tl--real-expt a b))))
 
 (defun tl--integer-value (x name)
   "Return the exact integer value of X, or signal naming NAME."
@@ -648,6 +1430,61 @@ exponent of an exact integer is an exact fraction."
           (t (signal 'termlisp-type-error
                      (list (format "%s expects an integer, got %S"
                                    name x)))))))
+
+(defun tl--simplest-rational (lo hi)
+  "Return the simplest exact rational between LO and HI, inclusive."
+  (cond ((tl-num-equal-p lo hi) lo)
+        ((tl-num-less-p hi 0)
+         (tl-num-neg (tl--simplest-rational (tl-num-neg hi) (tl-num-neg lo))))
+        ((tl-num-less-p lo 0) 0)
+        (t
+         (let ((q (tl-num-floor lo)))
+           (cond
+            ((tl-num-equal-p lo q) q)
+            ;; An integer lies strictly inside the interval: its floor is
+            ;; the smallest one above LO.
+            ((tl-num-less-p q (tl-num-floor hi)) (tl-num-add q 1))
+            (t
+             ;; No integer between the bounds, so recurse on the
+             ;; reciprocals of the fractional parts.
+             (tl-num-add
+              q
+              (tl-num-div
+               1
+               (tl--simplest-rational
+                (tl-num-div 1 (tl-num-sub hi q))
+                (tl-num-div 1 (tl-num-sub lo q)))))))))))
+
+(defun tl-num-rationalize (x e)
+  "Return the simplest rational within E of X, as R6RS defines it."
+  (let ((xi (tl-num-inexact-p x))
+        (ei (tl-num-inexact-p e)))
+    (cond
+     ((or (and (numberp x) (tl--nan-p x))
+          (and (numberp e) (tl--nan-p e)))
+      0.0e+NaN)
+     ((and (numberp x) (tl--infinite-p x)) x)
+     ((and (numberp e) (tl--infinite-p e))
+      (if (or xi ei) 0.0 0))
+     (t
+      (let* ((cx (tl--to-exact x))
+             (ce (tl--to-exact (if (tl-num-less-p e 0) (tl-num-neg e) e)))
+             (lo (tl-num-sub cx ce))
+             (hi (tl-num-add cx ce))
+             (r (tl--simplest-rational lo hi)))
+        (if (or xi ei) (tl-num-inexact r) r))))))
+
+(defun tl-num-exact-integer-sqrt (n)
+  "Return a two-element list of the integer square root of N and its remainder.
+R6RS returns two values; term-lisp has no multiple values, so the pair
+is returned as a `Cons' chain `(Cons ROOT (Cons REMAINDER Nil))'."
+  (unless (and (tl-num-integer-p n) (tl-num-exact-p n))
+    (signal 'termlisp-type-error
+            (list (format "exact-integer-sqrt expects an exact integer, got %S"
+                          n))))
+  (let* ((n (tl--integer-value n 'exact-integer-sqrt))
+         (root (tl--integer-sqrt n)))
+    (tl-values-to-list (list root (- n (* root root))))))
 
 ;;;; Numeric string conversion
 
@@ -673,73 +1510,32 @@ exponent of an exact integer is an exact fraction."
 (defun tl-num-number->string (x &optional radix)
   "Render the number X as a string, optionally in base RADIX."
   (setq radix (or radix 10))
-  (cond ((tl-complex-p x) (tl-complex->string x))
-        ((tl-fraction-p x)
-         (if (= radix 10)
-             (tl--real->string x)
-           (concat (tl--int->radix (nth 1 x) radix)
-                   "/" (tl--int->radix (nth 2 x) radix))))
+  (unless (and (integerp radix) (>= radix 2) (<= radix 36))
+    (signal 'termlisp-eval-error
+            (list (format "Radix must be an integer from 2 to 36, got %S"
+                          radix))))
+  (cond ((tl-complex-p x) (tl-complex->string x radix))
+        ((tl-fraction-p x) (tl--real->string x radix))
         ((tl-bigfloat-p x) (tl-bigfloat->string x))
         ((integerp x) (tl--int->radix x radix))
-        ((floatp x) (format "%s" x))
+        ((floatp x) (tl--real->string x radix))
         (t (signal 'termlisp-type-error
                    (list (format "number->string expects a number, got %S"
                                  x))))))
 
-(defun tl--parse-real (s &optional radix)
-  "Parse S as a real number, returning `False' when it is not one."
-  (setq radix (or radix 10))
-  (cond
-   ((string-match-p "\\`[+-]?[0-9]+\\'" s)
-    (string-to-number s radix))
-   ((string-match "\\`\\([+-]?\\)\\([0-9]+\\)/\\([0-9]+\\)\\'" s)
-    (let ((n (string-to-number (concat (match-string 1 s)
-                                       (match-string 2 s))
-                               radix))
-          (d (string-to-number (match-string 3 s) radix)))
-      (if (zerop d) 'False (tl-fraction n d))))
-   ((and (= radix 10)
-         (string-match-p "\\`[+-]?\\([0-9]+\\.[0-9]*\\|[0-9]*\\.[0-9]+\\)\\([eE][-+]?[0-9]+\\)?\\'" s))
-    (string-to-number s))
-   (t 'False)))
-
-(defun tl--parse-complex (s)
-  "Parse S as a complex number, returning `False' when it is not one."
-  (if (not (string-suffix-p "i" s))
-      'False
-    (let* ((body (substring s 0 (1- (length s))))
-           (split nil))
-      (if (or (equal body "") (equal body "+") (equal body "-"))
-          (setq split (cons "0" (if (equal body "-") "-1" "1")))
-        (let ((i (1- (length body))))
-          (while (>= i 1)
-            (let ((c (aref body i)))
-              (when (and (memq c '(?+ ?-))
-                         (not (memq (aref body (1- i)) '(?e ?E))))
-                (setq split (cons (substring body 0 i)
-                                  (substring body i))
-                      i -1)))
-            (setq i (1- i)))))
-      (if split
-          (let ((re (tl--parse-real (car split)))
-                (im (cond ((equal (cdr split) "+") 1)
-                          ((equal (cdr split) "-") -1)
-                          (t (tl--parse-real (cdr split))))))
-            (if (or (eq re 'False) (eq im 'False))
-                'False
-              (tl-complex re im)))
-        (let ((im (tl--parse-real body)))
-          (if (eq im 'False) 'False (tl-complex 0 im)))))))
-
 (defun tl-num-string->number (s &optional radix)
   "Parse S as a number, returning `False' when it is not one.
-Integers, fractions, decimal reals and rectangular complex numbers are
-understood; RADIX defaults to ten."
+The grammar is the reader's: integers, fractions, decimals, radix
+prefixes (`#x', `#o', `#b', `#d', `#e', `#i'), the special values
+(`+inf.0', `+nan.0'), and rectangular or polar complex numbers.  RADIX
+defaults to ten."
   (setq radix (or radix 10))
-  (or (let ((r (tl--parse-real s radix)))
-        (and (not (eq r 'False)) r))
-      (and (= radix 10) (tl--parse-complex s))
-      'False))
+  (unless (and (integerp radix) (>= radix 2) (<= radix 36))
+    (signal 'termlisp-eval-error
+            (list (format "Radix must be an integer from 2 to 36, got %S"
+                          radix))))
+  (let ((r (termlisp--string->number s radix)))
+    (if (eq r 'termlisp--not-a-number) 'False r)))
 
 ;;;; Builtins
 
@@ -881,15 +1677,15 @@ NAME names the caller."
 (tl-register-builtin
  '<=
  (lambda (args)
-   (tl--tower--chain args '<= (lambda (a b) (not (tl-num-less-p b a))))))
+   (tl--tower--chain args '<= #'tl-num-less-equal-p)))
 (tl-register-builtin
  '>
  (lambda (args)
-   (tl--tower--chain args '> (lambda (a b) (tl-num-less-p b a)))))
+   (tl--tower--chain args '> #'tl-num-greater-p)))
 (tl-register-builtin
  '>=
  (lambda (args)
-   (tl--tower--chain args '>= (lambda (a b) (not (tl-num-less-p a b))))))
+   (tl--tower--chain args '>= #'tl-num-greater-equal-p)))
 (tl-register-builtin
  'num-eq
  (lambda (args)
@@ -931,6 +1727,35 @@ NAME names the caller."
    (let ((p (tl--tower--two args 'expt)))
      (tl-num-expt (car p) (cdr p)))))
 (tl-register-builtin
+ 'sqrt
+ (lambda (args)
+   (tl-num-sqrt (tl--tower--one args 'sqrt))))
+(dolist (spec '((exp . tl-num-exp) (log . tl-num-log)
+                (sin . tl-num-sin) (cos . tl-num-cos) (tan . tl-num-tan)
+                (asin . tl-num-asin) (acos . tl-num-acos)))
+  (let ((name (car spec))
+        (fn (cdr spec)))
+    (tl-register-builtin name
+      (lambda (args) (funcall fn (tl--tower--one args name))))))
+(tl-register-builtin
+ 'atan
+ (lambda (args)
+   (tl--tower--numbers args 'atan)
+   (cond ((= (length args) 1) (tl-num-atan (nth 0 args)))
+         ((= (length args) 2) (tl-num-atan (nth 0 args) (nth 1 args)))
+         (t (signal 'termlisp-type-error
+                    (list (format "atan expects 1 or 2 arguments, got %d"
+                                  (length args))))))))
+(tl-register-builtin
+ 'rationalize
+ (lambda (args)
+   (let ((p (tl--tower--two args 'rationalize)))
+     (tl-num-rationalize (car p) (cdr p)))))
+(tl-register-builtin
+ 'exact-integer-sqrt
+ (lambda (args)
+   (tl-num-exact-integer-sqrt (tl--tower--one args 'exact-integer-sqrt))))
+(tl-register-builtin
  'floor
  (lambda (args) (tl-num-floor (tl--tower--real args 'floor))))
 (tl-register-builtin
@@ -955,11 +1780,46 @@ NAME names the caller."
  'mod
  (lambda (args)
    (let ((p (tl--tower--two args 'mod)))
-     (when (tl-num-zero-p (cdr p))
-       (signal 'termlisp-eval-error '("Division by zero")))
-     (tl-num-sub (car p)
-                 (tl-num-mul (cdr p)
-                             (tl-num-floor (tl-num-div (car p) (cdr p))))))))
+     (tl--floor-mod (car p) (cdr p)))))
+(tl-register-builtin
+ 'cl-gcd
+ (lambda (args)
+   (let ((p (tl--tower--two args 'cl-gcd)))
+     (tl-num-gcd2 (car p) (cdr p)))))
+(tl-register-builtin
+ 'tl-lcm
+ (lambda (args)
+   (let ((p (tl--tower--two args 'lcm)))
+     (tl-num-lcm2 (car p) (cdr p)))))
+;; R6RS's `div' arranges a non-negative remainder; the prelude spells
+;; `div' over this primitive.  `div0' centres the remainder on zero.
+(tl-register-builtin
+ 'floor-div
+ (lambda (args)
+   (let ((p (tl--tower--two args 'floor-div)))
+     (tl--floor-div (car p) (cdr p)))))
+(tl-register-builtin
+ 'div0
+ (lambda (args)
+   (let ((p (tl--tower--two args 'div0)))
+     (tl--div0 (car p) (cdr p)))))
+(tl-register-builtin
+ 'mod0
+ (lambda (args)
+   (let ((p (tl--tower--two args 'mod0)))
+     (tl--mod0 (car p) (cdr p)))))
+(tl-register-builtin
+ 'div-and-mod
+ (lambda (args)
+   (let ((p (tl--tower--two args 'div-and-mod)))
+     (tl-values-to-list (list (tl--floor-div (car p) (cdr p))
+                              (tl--floor-mod (car p) (cdr p)))))))
+(tl-register-builtin
+ 'div0-and-mod0
+ (lambda (args)
+   (let ((p (tl--tower--two args 'div0-and-mod0)))
+     (tl-values-to-list (list (tl--div0 (car p) (cdr p))
+                              (tl--mod0 (car p) (cdr p)))))))
 
 ;; R6RS predicates.
 (tl-register-builtin
@@ -996,40 +1856,44 @@ NAME names the caller."
    (let ((x (tl--tower--arg args 'exact-integer?)))
      (tl-bool (and (tl-num-exact-p x) (tl-num-integer-p x))))))
 (tl-register-builtin
+ 'real-valued?
+ (lambda (args)
+   (tl-bool (tl-num-real-valued-p (tl--tower--arg args 'real-valued?)))))
+(tl-register-builtin
+ 'rational-valued?
+ (lambda (args)
+   (tl-bool (tl-num-rational-valued-p (tl--tower--arg args 'rational-valued?)))))
+(tl-register-builtin
+ 'integer-valued?
+ (lambda (args)
+   (tl-bool (tl-num-integer-valued-p (tl--tower--arg args 'integer-valued?)))))
+(tl-register-builtin
  'nan?
  (lambda (args)
    (let ((x (tl--tower--arg args 'nan?)))
-     (tl-bool (cond ((floatp x) (isnan x))
-                    ((tl-complex-p x)
-                     (or (and (floatp (nth 1 x)) (isnan (nth 1 x)))
-                         (and (floatp (nth 2 x)) (isnan (nth 2 x)))))
-                    (t nil))))))
+     (cond ((not (tl-num-number-p x)) (tl-bool nil))
+           ((not (tl-num-real-p x))
+            (signal 'termlisp-type-error
+                    (list (format "nan? expects a real number, got %S" x))))
+           (t (tl-bool (tl--nan-p x)))))))
 (tl-register-builtin
  'infinite?
  (lambda (args)
    (let ((x (tl--tower--arg args 'infinite?)))
-     (tl-bool (cond ((floatp x) (= (abs x) 1.0e+INF))
-                    ((tl-complex-p x)
-                     (or (and (floatp (nth 1 x))
-                              (= (abs (nth 1 x)) 1.0e+INF))
-                         (and (floatp (nth 2 x))
-                              (= (abs (nth 2 x)) 1.0e+INF))))
-                    (t nil))))))
+     (cond ((not (tl-num-number-p x)) (tl-bool nil))
+           ((not (tl-num-real-p x))
+            (signal 'termlisp-type-error
+                    (list (format "infinite? expects a real number, got %S" x))))
+           (t (tl-bool (tl--infinite-p x)))))))
 (tl-register-builtin
  'finite?
  (lambda (args)
    (let ((x (tl--tower--arg args 'finite?)))
-     (tl-bool (and (tl-num-number-p x)
-                   (not (or (and (floatp x)
-                                 (or (isnan x) (= (abs x) 1.0e+INF)))
-                            (and (tl-complex-p x)
-                                 (let ((re (nth 1 x)) (im (nth 2 x)))
-                                   (or (and (floatp re)
-                                            (or (isnan re)
-                                                (= (abs re) 1.0e+INF)))
-                                       (and (floatp im)
-                                            (or (isnan im)
-                                                (= (abs im) 1.0e+INF)))))))))))))
+     (cond ((not (tl-num-number-p x)) (tl-bool nil))
+           ((not (tl-num-real-p x))
+            (signal 'termlisp-type-error
+                    (list (format "finite? expects a real number, got %S" x))))
+           (t (tl-bool (not (tl--special-float-p x))))))))
 
 ;; R6RS accessors and conversions.
 (tl-register-builtin

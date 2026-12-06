@@ -1274,7 +1274,7 @@ to an integer."
   (should (equal (tl-num-add (tl-bigfloat 1 10) (tl-bigfloat 2 10)) '(float 3 0)))
   (should (equal (tl-num-mul (tl-bigfloat 3 10) (tl-bigfloat 3 10)) '(float 9 0)))
   (should (equal (tl-num-add (tl-bigfloat 0.5 10) 1) '(float 15 -1)))
-  (should (equal (tl-num-add (tl-fraction 1 3) 0.5) '(float 833333333333 -12)))
+  (should (equal (tl-num-add (tl-fraction 1 3) 0.5) 0.8333333333333333))
   (should (equal (tl-num-div (tl-bigfloat 1 10) 3) '(float 333333333333 -12)))
   (should (equal (tl-num-quo (tl-bigfloat 10 3) 3) 3))
   (should (equal (tl-num-zero-p (tl-bigfloat 0 10)) t)))
