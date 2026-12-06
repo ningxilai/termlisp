@@ -202,6 +202,12 @@ dependency; it has been removed from the build and the user-facing docs.
   comparisons, `min`, `max`, `gcd`, `lcm`, `append` and friends accept
   Scheme operand counts, with two-operand calls still curried.  Gate: 912
   tests.
+- **R6RS mantissa widths.**  `x|p` literals round to a p-bit
+  significand (exact under `#e`); `number->string` takes the standard's
+  precision argument, printing the least width that round-trips and the
+  fewest decimal digits; subnormals print their width by default; and
+  the `s`/`f`/`d`/`l` exponent markers are recognised.  Gate: 1024
+  tests.
 - **Variadic lambda parameters.**  Dotted rest (`(a b . rest)`), the
   explicit `(:rest rest)` and a bare symbol parameter list collect the
   remaining arguments as a homogeneous termlisp `List`.  A distinct `->*`

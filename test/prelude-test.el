@@ -291,9 +291,11 @@
               "True" '(:type-check t))
 (tl-test-eval tl-tower-number-to-string "(number->string 1/3)" "1/3"
               '(:type-check t))
-;; The optional radix cannot ride on a fixed-arity HM scheme; it is a
-;; runtime extension, pinned without the static check.
-(tl-test-eval tl-tower-number-to-string-radix "(number->string 255 16)" "ff")(tl-test-eval tl-tower-string-to-number "(string->number \"1/3\")" "1/3"
+;; The optional radix rides on a variadic HM scheme, so the static
+;; check keeps working for the two-argument form.
+(tl-test-eval tl-tower-number-to-string-radix "(number->string 255 16)" "ff"
+              '(:type-check t))
+(tl-test-eval tl-tower-string-to-number "(string->number \"1/3\")" "1/3"
               '(:type-check t))
 (tl-test-eval tl-tower-string-to-complex "(string->number \"1+2i\")" "1+2i"
               '(:type-check t))
@@ -409,8 +411,95 @@
               "(string->number \"inf.0\")" "False")
 (tl-test-eval tl-tower-string-to-number-inf-as-digits
               "(string->number \"+inf.0\" 36)" "24171.0")
+
+;;; Mantissa width
+;;
+;; R6RS 4.2.8: `x|p' is the best binary floating-point approximation of
+;; x using a p-bit significand.  The suffix makes the value inexact
+;; unless `#e' asks for the exact rounded value.
+(tl-test-eval tl-tower-mantissa-default-inexact "(string->number \"5|3\")"
+              "5.0")
+(tl-test-eval tl-tower-mantissa-rounds-down "(string->number \"77|1\")"
+              "64.0")
+(tl-test-eval tl-tower-mantissa-rounds-even "(string->number \"9|3\")"
+              "8.0")
+(tl-test-eval tl-tower-mantissa-negative "(string->number \"-10|3\")"
+              "-10.0")
+(tl-test-eval tl-tower-mantissa-zero-width "(string->number \"-1|0\")"
+              "-0.0")
+(tl-test-eval tl-tower-mantissa-exact "(string->number \"#e0.1|1\")" "1/8")
+(tl-test-eval tl-tower-mantissa-exact-integer "(string->number \"#e12|0\")"
+              "0")
+(tl-test-eval tl-tower-mantissa-exact-53
+              "(string->number \"#e99999999999999983222784|53\")"
+              "99999999999999991611392")
+(tl-test-eval tl-tower-mantissa-exact-54
+              "(string->number \"#e99999999999999983222784|54\")"
+              "99999999999999983222784")
+(tl-test-eval tl-tower-mantissa-radix-16 "(string->number \"#x10|3\")"
+              "16.0")
+(tl-test-eval tl-tower-mantissa-complex-component
+              "(string->number \"1.5|3+2.0|4i\")" "1.5+2.0i")
+(tl-test-eval tl-tower-mantissa-refuses-ratio "(string->number \"1/2|3\")"
+              "False")
+(tl-test-eval tl-tower-mantissa-refuses-empty-width
+              "(string->number \"1|\")" "False")
+;; All R6RS exponent markers spell a decimal exponent, and a width
+;; applies after them.
+(tl-test-eval tl-tower-mantissa-marker-d "(string->number \"1d2|3\")" "96.0")
+(tl-test-eval tl-tower-mantissa-marker-s "(string->number \"1s2|3\")" "96.0")
+(tl-test-eval tl-tower-mantissa-marker-f "(string->number \"1f2|3\")" "96.0")
+(tl-test-eval tl-tower-mantissa-marker-l "(string->number \"1l2|3\")" "96.0")
+(tl-test-eval tl-tower-mantissa-marker-is-exponent "(string->number \"1d2\")"
+              "100.0")
+;; In a radix where the marker letter is a digit it is part of the
+;; number; where it is not, it still marks the exponent.
+(tl-test-eval tl-tower-mantissa-marker-hex-digit "(string->number \"#x1d2\")"
+              "466")
+(tl-test-eval tl-tower-mantissa-marker-hex-letter "(string->number \"#x1s2\")"
+              "256.0")
+;; A precision argument to `number->string' spells the width, and the
+;; finite result still reads back as the same number.
+(tl-test-eval tl-tower-number-to-string-precision
+              "(number->string 0.1 10 53)" "0.1|53" '(:type-check t))
+(tl-test-eval tl-tower-number-to-string-precision-100
+              "(number->string 100.5 10 53)" "100.5|53" '(:type-check t))
+(tl-test-eval tl-tower-number-to-string-precision-wide
+              "(number->string 1e-310 10 60)" "1e-310|60")
+(tl-test-eval tl-tower-number-to-string-precision-roundtrip
+              "(= 0.1 (string->number (number->string 0.1 10 5)))" "True")
+(tl-test-eval tl-tower-number-to-string-precision-complex
+              "(number->string 1.0+2.0i 10 5)" "1.0|5+2.0|5i")
+;; The width is the least one at least as large as the requested
+;; precision for which the string reads back as the value.  The double
+;; nearest 0.1 uses 52 significant bits, so a request for 5 still needs
+;; 52, while 0.5 and 0.75 use one and two bits.
+(tl-test-eval tl-tower-number-to-string-precision-least
+              "(number->string 0.1 10 5)" "0.1|52")
+(tl-test-eval tl-tower-number-to-string-precision-half
+              "(number->string 0.5 10 5)" "0.5|5")
+(tl-test-eval tl-tower-number-to-string-precision-few-digits
+              "(number->string 0.75 10 2)" "0.8|2")
+(tl-test-eval tl-tower-number-to-string-precision-few-digits-roundtrip
+              "(= 0.75 (string->number (number->string 0.75 10 2)))" "True")
+(tl-test-eval tl-tower-number-to-string-precision-negative-large
+              "(= -6.244509265124294e54
+                  (string->number (number->string -6.244509265124294e54 10 44)))"
+              "True")
+(tl-test-eval tl-tower-number-to-string-precision-subnormal
+              "(number->string 1e-310 10 5)" "1e-310|45")
+(tl-test-eval tl-tower-number-to-string-precision-integer-valued
+              "(number->string 1e22 10 5)" "1e22|52")
 (tl-test-eval tl-tower-number-to-string-subnormal "(number->string 5e-324)"
-              "5e-324")
+              "5e-324|1")
+(tl-test-eval tl-tower-number-to-string-subnormal-wide
+              "(number->string 1e-310)" "1e-310|45")
+(tl-test-reject tl-tower-number-to-string-precision-exact
+                "(number->string 1 10 24)" "precision")
+(tl-test-reject tl-tower-number-to-string-precision-radix
+                "(number->string 1.0 16 24)" "precision")
+(tl-test-reject tl-tower-number-to-string-precision-zero
+                "(number->string 1.0 10 0)" "Precision")
 (tl-test-reject tl-tower-number-to-string-bad-radix
                 "(number->string 255 1)" "Radix")
 (tl-test-reject tl-tower-string-to-number-bad-radix

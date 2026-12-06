@@ -210,36 +210,66 @@ digit of RADIX."
         (setq r (ash r -1) k (1+ k)))
       k)))
 
+(defun termlisp--binary-exponent (n d)
+  "Return floor(log2(N/D)) for positive exact integers N and D."
+  (let ((e (- (termlisp--bit-length n) (termlisp--bit-length d))))
+    (if (>= e 0)
+        (if (>= n (ash d e)) e (1- e))
+      (if (>= (ash n (- e)) d) e (1- e)))))
+
 (defun termlisp--fraction->double (n d)
-  "Round the exact fraction N/D to the nearest double.
-The quotient of two double-rounded operands can be one unit in the last
-place off, so the fraction becomes a long decimal first and the host
-reader rounds it once, exactly as `string->number' must."
-  (let* ((neg (< n 0))
-         (n (abs n))
-         (digits 800)
-         (scale (expt 10 digits))
-         (q (/ (* n scale) d))
-         (qs (number-to-string q))
-         (len (length qs))
-         (s (if (> len digits)
-                (concat (substring qs 0 (- len digits)) "."
-                        (substring qs (- len digits)))
-              (concat "0." (make-string (- digits len) ?0) qs))))
-    (* (string-to-number s) (if neg -1 1))))
+  "Round the exact fraction N/D to the nearest double, ties to even.
+The significand is computed as an exact integer quotient, so a value
+sitting exactly halfway between two doubles is rounded once and in the
+right direction; going through a double-rounded quotient or a truncated
+decimal string can lose that tie by one unit in the last place."
+  (if (zerop n)
+      0.0
+    (let* ((neg (< n 0))
+           (n (abs n))
+           (e (termlisp--binary-exponent n d))
+           (m (cond
+               ((> e 1023) nil)
+               ((< e -1022)
+                (termlisp--rounded-quotient (* n (ash 1 1074)) d))
+               (t
+                (let ((k (- 52 e)))
+                  (if (>= k 0)
+                      (termlisp--rounded-quotient (ash n k) d)
+                    (termlisp--rounded-quotient n (ash d (- k))))))))
+           (value (cond
+                   ((null m) 1.0e+INF)
+                   ((zerop m) 0.0)
+                   ((< e -1022)
+                    (* (float m) (expt 2.0 -1074)))
+                   (t
+                    (* (float m) (expt 2.0 (- (- 52 e))))))))
+      (* (if neg -1.0 1.0) value))))
 
 (defun termlisp--to-inexact-value (x)
   "Return X as a native double where X is an exact real."
   (cond ((floatp x) x)
-        ((integerp x) (float x))
+        ((integerp x)
+         ;; Emacs's own bignum conversion rounds a negative value away
+         ;; from zero but a positive one to nearest, so a large integer
+         ;; does not round symmetrically.  The exact conversion rounds
+         ;; the magnitude once and applies the sign afterwards.
+         (if (<= (termlisp--bit-length (abs x)) 53)
+             (float x)
+           (termlisp--fraction->double x 1)))
         ((and (consp x) (eq (car x) 'frac))
          (let* ((n (nth 1 x))
                 (d (nth 2 x))
                 (k (termlisp--power-of-two-exponent d)))
-           (if k
-               ;; A dyadic denominator scales by a power of two, so a
-               ;; subnormal such as 1/2^1074 does not divide by an
-               ;; infinite float; the scaling itself is exact.
+           (if (and k
+                    ;; `2^-k' is a representable subnormal down to
+                    ;; k = 1074, and an integer numerator of at most
+                    ;; 53 bits is exact as a double, so this scaling
+                    ;; rounds once (not at all, in fact).  Anything
+                    ;; else goes through the exact conversion, which
+                    ;; rounds the rational once with a real tie rule.
+                    (<= k 1074)
+                    (<= (termlisp--bit-length (abs n)) 53))
                (* (float n) (expt 2.0 (- k)))
              (termlisp--fraction->double n d))))
         (t x)))
@@ -279,12 +309,114 @@ inexact by default.  `#e' cannot make an infinity or NaN exact."
    (decimalp (termlisp--to-inexact-value value))
    (t value)))
 
+(defun termlisp--bit-length (n)
+  "Return the number of bits in the non-negative integer N."
+  (let ((len 0))
+    (while (> n 0)
+      (setq n (ash n -1)
+            len (1+ len)))
+    len))
+
+(defun termlisp--exact-abs (x)
+  "Return the absolute value of the exact real X."
+  (cond ((integerp x) (abs x))
+        ((and (consp x) (eq (car x) 'frac))
+         (list 'frac (abs (nth 1 x)) (nth 2 x)))
+        (t (abs x))))
+
+(defun termlisp--exact-negate (x)
+  "Return the negation of the exact real X."
+  (cond ((integerp x) (- x))
+        ((and (consp x) (eq (car x) 'frac))
+         (list 'frac (- (nth 1 x)) (nth 2 x)))
+        (t (- x))))
+
+(defun termlisp--rounded-quotient (n d)
+  "Return N/D rounded to the nearest integer, ties to even.
+N and D are non-negative exact integers and D is positive."
+  (let* ((q (/ n d))
+         (r (- n (* q d)))
+         (twice (* 2 r)))
+    (cond ((< twice d) q)
+          ((> twice d) (1+ q))
+          ((zerop (logand q 1)) q)
+          (t (1+ q)))))
+
+(defun termlisp--round-to-mantissa-width (x p)
+  "Round the exact non-negative real X to P significant bits.
+Rounding is to nearest with ties to even, as R6RS's `x|p' notation
+asks: the result is the best P-bit binary significand for X.  P may be
+zero, which yields exact zero."
+  (if (<= p 0)
+      0
+    (let* ((pair (if (integerp x)
+                     (cons x 1)
+                   (cons (nth 1 x) (nth 2 x))))
+           (a (car pair))
+           (b (cdr pair)))
+      (cond
+       ((zerop a) 0)
+       ;; A dyadic value whose numerator already fits in P bits is
+       ;; representable exactly; skipping the work also keeps a huge
+       ;; exactness prefix from shifting by an impractical amount.
+       ((and (termlisp--power-of-two-exponent b)
+             (>= p (termlisp--bit-length a)))
+        x)
+       (t
+        (let* ((e0 (- (termlisp--bit-length a)
+                      (termlisp--bit-length b)))
+               ;; E is floor(log2(X)), so 2^E <= X < 2^(E+1).
+               (e (if (if (>= e0 0)
+                          (< a (ash b e0))
+                        (< (ash a (- e0)) b))
+                      (1- e0)
+                    e0))
+               (shift (1+ (- e p)))
+               (n (if (>= shift 0) a (ash a (- shift))))
+               (d (if (>= shift 0) (ash b shift) b))
+               (q (termlisp--rounded-quotient n d)))
+          (if (>= shift 0)
+              (ash q shift)
+            (let* ((den (ash 1 (- shift)))
+                   (g (cl-gcd q den))
+                   (qn (/ q g))
+                   (dn (/ den g)))
+              (if (= dn 1) qn (list 'frac qn dn))))))))))
+
+(defun termlisp--mantissa-suffix (s)
+  "Split an R6RS `|P' mantissa-width suffix from S.
+Return `(BODY . P)' for a well-formed suffix, `(S . nil)' when S has
+none, or `invalid' when a `|' is present but the suffix is malformed."
+  (cond
+   ((not (string-match-p "|" s)) (cons s nil))
+   ((string-match "\\`\\([^|]+\\)|\\([0-9]+\\)\\'" s)
+    (cons (match-string 1 s) (string-to-number (match-string 2 s))))
+   (t 'invalid)))
+
+(defun termlisp--exponent-marker-p (ch radix)
+  "Return non-nil when CH is an exponent marker in RADIX.
+R6RS spells the markers `e', `s', `f', `d' and `l'; a letter that is a
+digit of RADIX is part of the number instead, so `e' is a hex digit
+while `s' is a marker even in base sixteen."
+  (and (memq (downcase ch) '(?e ?s ?f ?d ?l))
+       (let ((d (termlisp--digit-value ch)))
+         (or (null d) (>= d radix)))))
+
+(defun termlisp--exponent-marker-position (s radix)
+  "Return the index of the first exponent marker in S, or nil."
+  (let ((i 0) (n (length s)) (pos nil))
+    (while (and (< i n) (not pos))
+      (when (termlisp--exponent-marker-p (aref s i) radix)
+        (setq pos i))
+      (setq i (1+ i)))
+    pos))
+
 (defun termlisp--parse-ureal-exact (s radix)
   "Parse unsigned real S in RADIX as an exact rational.
 Return `(VALUE . DECIMALP)', where DECIMALP says a decimal point or an
 exponent made the syntax inexact by default, or nil when S is not a
 real."
-  (let* ((marker (and (<= radix 14) (string-match "[eE]" s)))
+  (let* ((marker (termlisp--exponent-marker-position s radix))
          (mant (if marker (substring s 0 marker) s))
          (expstr (and marker (substring s (1+ marker))))
          (exp (cond ((null expstr) 0)
@@ -358,9 +490,6 @@ real."
                 (decimalp (cdr parsed)))
             (cons (cond
                    ((not neg) v)
-                   ;; A decimal negative zero keeps its sign; an exact
-                   ;; zero has none to keep.
-                   ((and decimalp (numberp v) (zerop v)) -0.0)
                    ((integerp v) (- v))
                    ((and (consp v) (eq (car v) 'frac))
                     (termlisp--normalize-fraction (- (nth 1 v)) (nth 2 v)))
@@ -371,43 +500,99 @@ real."
   "Parse S as one real component.
 RADIX is the input radix, EXACTNESS is nil, `exact' or `inexact', and
 ALLOW-PLUS admits a leading `+'.  Return the number or
-`termlisp--not-a-number'."
+`termlisp--not-a-number'.  An R6RS `|P' mantissa width rounds the value
+to P significant bits; it is legal only on a decimal or integer, and it
+makes the result inexact unless `#e' says otherwise."
   (if (or (null s)
           (and (not allow-plus)
                (string-prefix-p "+" s)
                (not (termlisp--signed-special-p s))))
       termlisp--not-a-number
-    (let ((parsed (termlisp--parse-real-value s radix)))
-      (if parsed
-          (let ((value (car parsed))
-                (decimalp (cdr parsed)))
-            (if (and decimalp (= radix 10)
-                     (not (eq exactness 'exact))
-                     (not (termlisp--special-real-p value)))
-                ;; Emacs rounds a decimal string to a double directly;
-                ;; going through the exact rational would round twice
-                ;; and could underflow a subnormal to zero.  A trailing
-                ;; dot (`2.') comes back as an integer, so make the one
-                ;; inexact value the decimal syntax denotes.
-                (let ((v (string-to-number s)))
-                  (if (and (integerp v) (string-match-p "\\." s))
-                      (float v)
-                    v))
-              (or (termlisp--apply-exactness value decimalp exactness)
-                  termlisp--not-a-number)))
-        termlisp--not-a-number))))
+    (let ((split (termlisp--mantissa-suffix s)))
+      (cond
+       ((eq split 'invalid) termlisp--not-a-number)
+       ((cdr split)
+        (let* ((body (car split))
+               (p (cdr split))
+               (parsed (and (not (string-match-p "/" body))
+                            (termlisp--parse-real-value body radix))))
+          (if (or (not parsed)
+                  (termlisp--special-real-p (car parsed))
+                  (not (or (integerp (car parsed))
+                           (and (consp (car parsed))
+                                (eq (car (car parsed)) 'frac)))))
+              termlisp--not-a-number
+            (let* ((value (car parsed))
+                   (neg (string-prefix-p "-" body))
+                   (mag (termlisp--exact-abs value))
+                   (parts (if (integerp mag)
+                              (cons mag 1)
+                            (cons (nth 1 mag) (nth 2 mag))))
+                   ;; An inexact result has at most 53 significant bits,
+                   ;; so a width far beyond the input's own precision
+                   ;; cannot change it.  Capping the width keeps a huge
+                   ;; `|P' from shifting an impossibly large integer;
+                   ;; the cap is Chez's, two bits over the 53 that a
+                   ;; double can hold.
+                   (p* (if (eq exactness 'exact)
+                           p
+                         (min p (+ (termlisp--bit-length (car parts))
+                                   (termlisp--bit-length (cdr parts))
+                                   55))))
+                   (rounded (termlisp--round-to-mantissa-width mag p*))
+                   (signed (if neg
+                               (termlisp--exact-negate rounded)
+                             rounded)))
+              (if (eq exactness 'exact)
+                  signed
+                (let ((v (termlisp--to-inexact-value signed)))
+                  (if (and neg (zerop v)) -0.0 v)))))))
+       (t
+        (let* ((parsed (termlisp--parse-real-value s radix))
+               (result
+                (when parsed
+                  (let ((value (car parsed))
+                        (decimalp (cdr parsed)))
+                    (if (and decimalp (= radix 10)
+                             (not (eq exactness 'exact))
+                             (not (termlisp--special-real-p value))
+                             ;; Emacs's own reader knows `e' but not the
+                             ;; other R6RS markers (`s', `f', `d', `l');
+                             ;; those take the exact-decimal route below
+                             ;; so the exponent is not silently ignored.
+                             (let ((mk (termlisp--exponent-marker-position
+                                        s radix)))
+                               (or (null mk)
+                                   (memq (downcase (aref s mk)) '(?e)))))
+                        ;; Emacs rounds a decimal string to a double directly;
+                        ;; going through the exact rational would round twice
+                        ;; and could underflow a subnormal to zero.  A trailing
+                        ;; dot (`2.') comes back as an integer, so make the one
+                        ;; inexact value the decimal syntax denotes.
+                        (let ((v (string-to-number s)))
+                          (if (and (integerp v) (string-match-p "\\." s))
+                              (float v)
+                            v))
+                      (or (termlisp--apply-exactness value decimalp exactness)
+                          termlisp--not-a-number))))))
+          (if (and (floatp result) (zerop result)
+                   (string-prefix-p "-" s))
+              -0.0
+            (or result termlisp--not-a-number))))))))
 
-(defun termlisp--complex-split (body)
+(defun termlisp--complex-split (body radix)
   "Split complex BODY at its real/imaginary separator.
 Return `(REAL . IMAG)' as strings, or nil when BODY has no internal
 sign.  A sign after an exponent marker is part of the exponent, and a
-sign at position zero is the sign of the whole token."
+sign at position zero is the sign of the whole token.  RADIX decides
+which letters count as exponent markers."
   (let ((i (1- (length body)))
         (split nil))
     (while (and (>= i 1) (not split))
       (let ((c (aref body i)))
         (when (and (memq c '(?+ ?-))
-                   (not (memq (aref body (1- i)) '(?e ?E))))
+                   (not (termlisp--exponent-marker-p
+                         (aref body (1- i)) radix)))
           (setq split (cons (substring body 0 i) (substring body i)))))
       (setq i (1- i)))
     split))
@@ -440,12 +625,6 @@ reader atom does not."
       (let* ((exactness (nth 0 prefixes))
              (base (or (nth 1 prefixes) radix 10))
              (body (nth 2 prefixes))
-             ;; Chez accepts a `|PREC' suffix on decimal input; the
-             ;; tower has one inexact precision, so the suffix is
-             ;; accepted and dropped.
-             (body (if (string-match "\\`\\(.*\\)|[0-9]+\\'" body)
-                       (match-string 1 body)
-                     body))
              (n (length body)))
         (cond
          ((= n 0) termlisp--not-a-number)
@@ -473,7 +652,7 @@ reader atom does not."
           (let* ((without (substring body 0 (1- n)))
                  (split (cond ((equal without "+") (cons "0" "1"))
                               ((equal without "-") (cons "0" "-1"))
-                              (t (termlisp--complex-split without)))))
+                              (t (termlisp--complex-split without base)))))
             (if split
                 (let ((re (termlisp--parse-real-component
                            (car split) base exactness t))
