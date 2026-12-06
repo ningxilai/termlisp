@@ -198,25 +198,45 @@ how the tower keeps a complex number's components at one exactness."
   "Return non-nil when X is a Calc bigfloat."
   (and (consp x) (eq (car x) 'float)))
 
+(defun tl--bigfloat-positional (m e)
+  "Render the decimal M times ten to the E positionally.
+M is an integer; the caller supplies the sign in M itself."
+  (let* ((neg (< m 0))
+         (digits (number-to-string (abs m)))
+         (n (length digits)))
+    (concat (if neg "-" "")
+            (cond ((>= e 0)
+                   (concat digits (make-string e ?0)))
+                  ((<= (- e) n)
+                   (let ((head (substring digits 0 (+ n e))))
+                     (concat (if (zerop (length head)) "0" head) "."
+                             (substring digits (+ n e)))))
+                  (t
+                   (concat "0." (make-string (- (- e) n) ?0) digits))))))
+
 (defun tl-bigfloat->string (x)
   "Render the bigfloat X as a decimal string.
 A bigfloat is the finite decimal MANT times ten to the EXPT, so the
-rendering is exact."
+rendering is exact.  As with a double, a leading digit at the tenth
+power of ten or beyond, or below the minus third, switches to
+exponential notation; a bigfloat can carry an exponent far outside the
+double range, and its exact expansion there would run to hundreds of
+digits.  The exponent is decimal, with no plus sign and no leading
+zeroes, so 413 times ten to the 1453 is `4.13e1455'."
   (let ((m (nth 1 x)) (e (nth 2 x)))
     (if (zerop m)
         "0"
-      (let* ((neg (< m 0))
-             (digits (number-to-string (abs m)))
-             (n (length digits)))
-        (concat (if neg "-" "")
-                (cond ((>= e 0)
-                       (concat digits (make-string e ?0)))
-                      ((<= (- e) n)
-                       (let ((head (substring digits 0 (+ n e))))
-                         (concat (if (zerop (length head)) "0" head) "."
-                                 (substring digits (+ n e)))))
-                      (t
-                       (concat "0." (make-string (- (- e) n) ?0) digits))))))))
+      (let* ((raw (number-to-string (abs m)))
+             (digits (replace-regexp-in-string "0+\\'" "" raw))
+             (lead (+ e (length raw) -1)))
+        (if (or (<= lead -4) (>= lead 10))
+            (concat (if (< m 0) "-" "")
+                    (substring digits 0 1)
+                    (if (> (length digits) 1)
+                        (concat "." (substring digits 1))
+                      "")
+                    "e" (number-to-string lead))
+          (tl--bigfloat-positional m e))))))
 
 (defconst tl--smallest-normal-double 2.2250738585072014e-308
   "The smallest positive normal IEEE double.")
@@ -234,23 +254,79 @@ a range Elisp can truncate."
     (tl--bit-length
      (truncate (* (abs x) (expt 2.0 537) (expt 2.0 537)))))))
 
+(defun tl--strip-leading-zeroes (s)
+  "Return S without its leading zeroes."
+  (replace-regexp-in-string "\\`0+" "" s))
+
+(defun tl--float-parts-from-string (s &optional exponentp)
+  "Return the significant digits and leading exponent of S.
+S is unsigned and positional; with EXPONENTP a decimal exponent follows
+an `e'.  The result is `(DIGITS . E)', where DIGITS keeps no leading or
+trailing zeroes and the value is the first digit, a radix point, the
+rest, times the radix to the E.  E is the exponent of the first digit,
+so 0.0012 gives DIGITS `12' and E -3."
+  (let* ((epos (and exponentp (string-match "[eE]" s)))
+         (exp (if epos (string-to-number (substring s (1+ epos))) 0))
+         (mant (if epos (substring s 0 epos) s))
+         (dot (string-match "\\." mant))
+         (before (if dot dot (length mant)))
+         (raw (if dot
+                  (concat (substring mant 0 dot) (substring mant (1+ dot)))
+                mant))
+         (digits (tl--strip-leading-zeroes raw)))
+    (if (string= digits "")
+        (cons "0" 0)
+      (let ((lead (- (length raw) (length digits))))
+        (cons (replace-regexp-in-string "0+\\'" "" digits)
+              (+ (- before 1 lead) exp))))))
+
+(defun tl--format-real-digits (neg digits e radix)
+  "Render NEG, DIGITS and E as a float in RADIX.
+E is the exponent of the leading digit.  Chez switches to exponential
+notation when that exponent is at most -4 or at least 10 (for radix ten
+and below), and always prints a radix above ten positionally; its
+exponent carries no plus sign and is itself spelled in RADIX."
+  (let ((sign (if neg "-" "")))
+    (if (and (<= radix 10) (or (<= e -4) (>= e 10)))
+        (concat sign
+                (substring digits 0 1)
+                (if (> (length digits) 1)
+                    (concat "." (substring digits 1))
+                  "")
+                "e" (tl--int->radix e radix))
+      (concat sign
+              (if (>= e 0)
+                  (let ((int-len (1+ e))
+                        (len (length digits)))
+                    (cond ((> len int-len)
+                           (concat (substring digits 0 int-len)
+                                   "." (substring digits int-len)))
+                          ((= len int-len)
+                           (concat digits ".0"))
+                          (t
+                           (concat digits
+                                   (make-string (- int-len len) ?0)
+                                   ".0"))))
+                (concat "0." (make-string (- -1 e) ?0) digits))))))
+
 (defun tl--double->string-bare (x)
   "Render the Elisp float X in R6RS notation, without a width suffix.
 The special values get the spellings the standard reserves for them
-(`+inf.0', `-inf.0', `+nan.0'); a finite value keeps the shortest
-round-tripping decimal Elisp prints, with the exponent's redundant
-sign and leading zeroes removed."
+(`+inf.0', `-inf.0', `+nan.0').  A finite value keeps Elisp's shortest
+round-tripping digits but takes Chez's spelling: positional between
+1e-3 and 1e9, exponential outside that range, with no plus sign and no
+leading zeroes in the exponent."
   (cond
    ((isnan x) "+nan.0")
    ((= x 1.0e+INF) "+inf.0")
    ((= x -1.0e+INF) "-inf.0")
+   ((zerop x) (if (tl--negative-zero-p x) "-0.0" "0.0"))
    (t
-    (let ((s (format "%s" x)))
-      (if (string-match "\\`\\(.*[0-9.]\\)[eE]\\([+-]?\\)0*\\([0-9]+\\)\\'" s)
-          (concat (match-string 1 s) "e"
-                  (if (equal (match-string 2 s) "-") "-" "")
-                  (match-string 3 s))
-        s)))))
+    (let* ((s (format "%s" x))
+           (neg (string-prefix-p "-" s))
+           (parts (tl--float-parts-from-string
+                   (if neg (substring s 1) s) t)))
+      (tl--format-real-digits neg (car parts) (cdr parts) 10)))))
 
 (defun tl--double->string (x)
   "Render the Elisp float X in R6RS external notation.
@@ -307,7 +383,7 @@ decimal result."
         (concat (substring s 0 1)
                 (when (> n 1) (concat "." (substring s 1)))
                 "e" (number-to-string e)))
-    (let ((s (tl-bigfloat->string (list 'float m q))))
+    (let ((s (tl--bigfloat-positional m q)))
       (if (string-match-p "\\." s) s (concat s ".0")))))
 
 (defun tl--strip-decimal-zeroes (m q)
@@ -910,90 +986,76 @@ every IEEE double in a power-of-two radix."
             len (1+ len)))
     len))
 
-(defun tl--round-quotient (num den)
-  "Return NUM/DEN rounded to the nearest integer, breaking ties upward.
-Chez rounds a half-integer grid point up when it prints an inexact
-number, so the generator follows the same rule."
-  (let* ((q (/ num den))
-         (r (- num (* q den))))
-    (if (>= (* 2 r) den) (1+ q) q)))
+(defun tl--radix-exponent (n d radix)
+  "Return floor(log_RADIX (N/D)) for positive exact integers N and D."
+  (if (>= n d)
+      (let ((e 0)
+            (scaled (* d radix)))
+        (while (>= n scaled)
+          (setq scaled (* scaled radix)
+                e (1+ e)))
+        e)
+    (let ((e 0)
+          (scaled n))
+      (while (< scaled d)
+        (setq scaled (* scaled radix)
+              e (1- e)))
+      e)))
 
-(defun tl--significand-even-p (n len subnormal)
-  "Return non-nil when the double represented by N of LEN bits is even.
-SUBNORMAL says the value has no implicit leading bit."
-  (if subnormal
-      (zerop (logand n 1))
-    (let ((shift (- 53 len)))
-      (or (> shift 0)
-          (zerop (logand n 1))))))
+(defun tl--radix-candidate-string (q e radix)
+  "Render Q times RADIX^E in RADIX for the reader to check.
+Q is a positive integer and E is the exponent of its leading digit.
+An exponent marker is used only where `e' is not itself a digit."
+  (let ((digits (tl--int->radix q radix)))
+    (if (<= radix 14)
+        (concat (substring digits 0 1)
+                (if (> (length digits) 1)
+                    (concat "." (substring digits 1))
+                  "")
+                "e" (tl--int->radix e radix))
+      (tl--format-real-digits nil digits e radix))))
 
-(defun tl--diff-within-half-p (diff pow d s even)
-  "Return non-nil when DIFF/(POW*D) rounds to the same double as 2^S.
-DIFF is the distance from the candidate value to the exact one, POW is
-the radix to the digit count, and S is the binary exponent of half the
-spacing.  A value exactly at the midpoint still rounds back when the
-double's significand is EVEN."
-  (if (>= s 0)
-      (let ((rhs (* pow d (expt 2 s))))
-        (or (< diff rhs) (and (= diff rhs) even)))
-    (let ((lhs (* diff (expt 2 (- s))))
-          (rhs (* pow d)))
-      (or (< lhs rhs) (and (= lhs rhs) even)))))
-
-(defun tl--fraction->shortest-positional (n d radix)
-  "Render positive N/D in RADIX with the fewest fractional digits.
-N/D is the exact value of a double, so D is a power of two.  A digit
-count round-trips when the nearest RADIX-ary value of that length falls
-inside the double's rounding interval; the search stops at the first
-such count."
-  (let* ((kbits (1- (tl--bit-length d)))
-         (len (tl--bit-length n))
-         (e (- len 1 kbits))
-         (sub (< e -1022))
-         (up (if sub -1074 (- e 52)))
-         (even (tl--significand-even-p n len sub))
-         (k 0)
-         (pow 1)
-         (scaled n)
-         (found nil)
-         (m 0))
+(defun tl--fraction->shortest-radix (n d radix x)
+  "Return the shortest `(DIGITS . E)' for X = N/D in RADIX.
+The digits are the fewest significant digits whose RADIX-ary value,
+read back by this reader, is exactly X.  Both neighbours of the
+truncation are tried, so a value sitting at a rounding boundary still
+gets the side that reproduces it.  X must be the positive double whose
+exact value is N/D."
+  (let* ((e (tl--radix-exponent n d radix))
+         (k 1)
+         (found nil))
     (while (and (not found) (<= k 1200))
-      (setq m (tl--round-quotient scaled d))
-      (let ((diff (abs (- (* m d) scaled))))
-        (if (zerop diff)
-            (setq found t)
-          (let ((higher (> (* m d) scaled)))
-            (when (tl--diff-within-half-p
-                   diff pow d
-                   (cond (sub -1075)
-                         ((and (= n 1) (> e -1022) (not higher)) (- up 2))
-                         (t (- up 1)))
-                   even)
-              (setq found t)))))
-      (unless found
-        (setq pow (* pow radix)
-              scaled (* scaled radix)
-              k (1+ k))))
-    (cons k m)))
-
-(defun tl--positional-string (m k radix)
-  "Render M/RADIX^K positionally, with K fractional digits."
-  (let* ((digits (tl--int->radix m radix))
-         (len (length digits)))
-    (if (zerop k)
-        (concat digits ".0")
-      (if (> len k)
-          (concat (substring digits 0 (- len k)) "."
-                  (substring digits (- len k)))
-        (concat "0." (make-string (- k len) ?0) digits)))))
+      (let* ((shift (- (1+ e) k))
+             (num (if (>= shift 0)
+                      n
+                    (* n (expt radix (- shift)))))
+             (den (if (>= shift 0)
+                      (* d (expt radix shift))
+                    d))
+             (q (/ num den)))
+        (dolist (candidate (if (< (* 2 (- num (* q den))) den)
+                              (list q (1+ q))
+                            (list (1+ q) q)))
+          (unless found
+            (let* ((digits (tl--int->radix candidate radix))
+                   (ce (+ shift (1- (length digits))))
+                   (s (tl--radix-candidate-string candidate ce radix))
+                   (parsed (termlisp--string->number s radix)))
+              (when (and (floatp parsed) (= parsed x))
+                (setq found (cons (replace-regexp-in-string
+                                   "0+\\'" "" digits)
+                                  ce)))))))
+      (setq k (1+ k)))
+    (or found (cons (tl--int->radix 1 radix) e))))
 
 (defun tl--double->radix (x radix)
   "Render the finite double X in base RADIX.
-Base ten keeps the shortest round-tripping spelling; a power-of-two
-base spells the double's exact expansion, which is finite because every
-double is a dyadic rational.  Any other base uses the shortest
-expansion that reads back as X.  An integral value carries a trailing
-`.0', as Scheme's external notation requires."
+The digits are the shortest form that reads back as X (exact for a
+power-of-two base, whose expansion terminates); Chez's positional or
+exponential spelling is then chosen from the leading exponent, which is
+spelled in RADIX as well.  An integral value keeps a trailing `.0' when
+it prints positionally."
   (cond ((or (isnan x) (= (abs x) 1.0e+INF)) (tl--double->string x))
         ((= radix 10) (tl--double->string x))
         ((tl--negative-zero-p x) "-0.0")
@@ -1004,12 +1066,14 @@ expansion that reads back as X.  An integral value carries a trailing
                 (d (if (integerp f) 1 (nth 2 f)))
                 (neg (< n 0))
                 (n (abs n))
-                (body (if (tl--power-of-two-radix-p radix)
-                          (tl--fraction->positional n d radix)
-                        (let ((km (tl--fraction->shortest-positional n d radix)))
-                          (tl--positional-string (cdr km) (car km) radix))))
+                (parts (if (tl--power-of-two-radix-p radix)
+                           (tl--float-parts-from-string
+                            (tl--fraction->positional n d radix))
+                         (tl--fraction->shortest-radix n d radix (abs x))))
+                (text (tl--format-real-digits neg (car parts) (cdr parts)
+                                             radix))
                 (m (tl--double-significand-width x)))
-           (concat (if neg "-" "") body
+           (concat text
                    (if (and (> m 0) (< m 53))
                        (concat "|" (number-to-string m))
                      ""))))))

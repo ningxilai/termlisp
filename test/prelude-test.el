@@ -505,6 +505,36 @@
 (tl-test-reject tl-tower-string-to-number-bad-radix
                 "(string->number \"10\" 1)" "Radix")
 
+;;; Fixed versus exponential notation
+
+;; Chez writes a value exponentially once its leading digit reaches the
+;; tenth power (or falls below the minus third) of the output radix, and
+;; spells the exponent in that radix; everything else stays positional,
+;; including every radix above ten, whose digits would collide with the
+;; `e' marker.
+(tl-test-eval tl-tower-notation-exponent-high "(number->string 1e10)"
+              "1e10")
+(tl-test-eval tl-tower-notation-fixed-high "(number->string 1e9)"
+              "1000000000.0")
+(tl-test-eval tl-tower-notation-exponent-low "(number->string 1e-4)"
+              "1e-4")
+(tl-test-eval tl-tower-notation-fixed-low "(number->string 0.001)"
+              "0.001")
+(tl-test-eval tl-tower-notation-negative "(number->string -1e10)"
+              "-1e10")
+(tl-test-eval tl-tower-notation-roundtrip
+              "(= 1e10 (string->number (number->string 1e10)))" "True")
+(tl-test-eval tl-tower-notation-binary-exponent
+              "(number->string 1024.0 2)" "1e1010")
+(tl-test-eval tl-tower-notation-binary-fixed
+              "(number->string 512.0 2)" "1000000000.0")
+(tl-test-eval tl-tower-notation-binary-fraction
+              "(number->string 0.0625 2)" "1e-100")
+(tl-test-eval tl-tower-notation-binary-fraction-fixed
+              "(number->string 0.125 2)" "0.001")
+(tl-test-eval tl-tower-notation-high-radix-positional
+              "(number->string 1e10 16)" "2540be400.0")
+
 ;;; Scheme-style variadic operators
 
 ;; Lisp's operators take any number of operands.  The two-operand case

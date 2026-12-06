@@ -1265,7 +1265,14 @@ a ground method call resolves a concrete instance dictionary."
                  "0.333333333333"))
   (should (equal (tl-bigfloat->string (tl-bigfloat 12000 5)) "12000"))
   (should (equal (tl-bigfloat->string (tl-bigfloat -0.001 10)) "-0.001"))
-  (should (equal (tl-bigfloat->string (tl-bigfloat 0 10)) "0")))
+  (should (equal (tl-bigfloat->string (tl-bigfloat 0 10)) "0"))
+  ;; An exponent outside the double range takes scientific notation, as
+  ;; Calc spells it, rather than unfolding to hundreds of digits; an
+  ;; ordinary value keeps its exact positional spelling.
+  (should (equal (tl-bigfloat->string '(float 413 1453)) "4.13e1455"))
+  (should (equal (tl-bigfloat->string '(float 1 10)) "1e10"))
+  (should (equal (tl-bigfloat->string '(float 1 -4)) "1e-4"))
+  (should (equal (tl-bigfloat->string '(float 1 -3)) "0.001")))
 
 (ert-deftest tl-numeric-bigfloat-arithmetic ()
   "Tower arithmetic is exact end to end.

@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 921/921.
+- `make test` — the full ERT suite, currently 1035/1035.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -206,8 +206,11 @@ dependency; it has been removed from the build and the user-facing docs.
   significand (exact under `#e`); `number->string` takes the standard's
   precision argument, printing the least width that round-trips and the
   fewest decimal digits; subnormals print their width by default; and
-  the `s`/`f`/`d`/`l` exponent markers are recognised.  Gate: 1024
-  tests.
+  the `s`/`f`/`d`/`l` exponent markers are recognised.  Doubles and
+  bigfloats take Chez/Calc-style exponential notation once the leading
+  digit reaches the tenth power of the radix or falls below the minus
+  third, with the exponent spelled in that radix and, for a bigfloat,
+  no bound on its size.  Gate: 1035 tests.
 - **Variadic lambda parameters.**  Dotted rest (`(a b . rest)`), the
   explicit `(:rest rest)` and a bare symbol parameter list collect the
   remaining arguments as a homogeneous termlisp `List`.  A distinct `->*`
