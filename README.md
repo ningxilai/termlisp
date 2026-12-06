@@ -925,6 +925,26 @@ the exact tower pays for Calc. The R6RS surface also includes
 `inexact->exact`, `quotient`, `remainder`, `modulo`, `number->string`
 and `string->number`.
 
+A numeric literal may carry an R6RS mantissa width, `x|p`, which asks
+for the best binary approximation of `x` using a `p`-bit significand;
+a nonempty width also makes the default representation inexact, while
+`#e` keeps the rounded value exact.  A third argument to
+`number->string` spells the width when printing an inexact number, and
+follows the standard's minimum: the width is the least one at least as
+large as the requested precision for which the string reads back as the
+same number, and the digits are shortened when the width is below double
+precision.  A subnormal prints its actual width even without a request,
+so `(number->string 5e-324)` is `"5e-324|1"`, and a normal that happens
+to use all 53 bits keeps no suffix.  For example:
+
+```lisp
+(string->number "1.5|3")        ; 1.5
+(string->number "#e0.1|1")      ; 1/8
+(number->string 0.1 10 5)       ; "0.1|52"
+(number->string 0.75 10 2)      ; "0.8|2"
+(number->string 0.5 10 5)       ; "0.5|5"
+```
+
 The arithmetic, comparison and boolean operators are variadic in the
 Lisp tradition, not just binary. `(+ 1 2 3 4)` is `10`, `(+)` is `0`,
 `(*)` is `1`, `(- 10 1 2)` is `7`, `(/ 2)` is the reciprocal `1/2`,

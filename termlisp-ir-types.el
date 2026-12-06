@@ -667,10 +667,10 @@ whole program."
     (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a (tl-tbool))))))
 (let ((a (tl-fresh-tvar)))
   (tl-register-builtin-type 'number->string
-    (tl-tscheme (list a) (tl-tarrow a (tl-tstring)))))
+    (tl-tscheme (list a) (tl-tvariadic (list a) (tl-tint) (tl-tstring)))))
 (let ((a (tl-fresh-tvar)))
   (tl-register-builtin-type 'string->number
-    (tl-tscheme (list a) (tl-tarrow (tl-tstring) a))))
+    (tl-tscheme (list a) (tl-tvariadic (list (tl-tstring)) (tl-tint) a))))
 (let ((a (tl-fresh-tvar)))
   (tl-register-builtin-type 'expt
     (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a)))))

@@ -218,8 +218,24 @@ rendering is exact."
                       (t
                        (concat "0." (make-string (- (- e) n) ?0) digits))))))))
 
-(defun tl--double->string (x)
-  "Render the Elisp float X in R6RS external notation.
+(defconst tl--smallest-normal-double 2.2250738585072014e-308
+  "The smallest positive normal IEEE double.")
+
+(defun tl--double-significand-width (x)
+  "Return the number of significant bits in the finite double X.
+A normal value carries a full 53-bit significand, a subnormal one only
+the bits its fraction actually uses, and zero none.  Scaling a
+subnormal by two powers of 2^537 is exact and brings its fraction into
+a range Elisp can truncate."
+  (cond
+   ((zerop x) 0)
+   ((>= (abs x) tl--smallest-normal-double) 53)
+   (t
+    (tl--bit-length
+     (truncate (* (abs x) (expt 2.0 537) (expt 2.0 537)))))))
+
+(defun tl--double->string-bare (x)
+  "Render the Elisp float X in R6RS notation, without a width suffix.
 The special values get the spellings the standard reserves for them
 (`+inf.0', `-inf.0', `+nan.0'); a finite value keeps the shortest
 round-tripping decimal Elisp prints, with the exponent's redundant
@@ -235,6 +251,125 @@ sign and leading zeroes removed."
                   (if (equal (match-string 2 s) "-") "-" "")
                   (match-string 3 s))
         s)))))
+
+(defun tl--double->string (x)
+  "Render the Elisp float X in R6RS external notation.
+A subnormal double spells its actual mantissa width as `|P', as R6RS
+recommends and Chez does, so the printed form reads back unchanged."
+  (let ((s (tl--double->string-bare x)))
+    (if (or (isnan x) (= (abs x) 1.0e+INF))
+        s
+      (let ((m (tl--double-significand-width x)))
+        (if (and (> m 0) (< m 53))
+            (concat s "|" (number-to-string m))
+          s)))))
+
+(defun tl--double-actual-significand-width (x)
+  "Return the number of significand bits the finite double X really uses.
+Unlike `tl--double-significand-width', which follows Chez in giving a
+normal value the full 53 bits, this counts only the bits up to the last
+one set: a dyadic such as 0.5 needs one bit, not 53.  R6RS calls for
+this smaller number when it asks for the least mantissa width that
+still reads back as X.  Scaling by powers of two is exact, so the
+significand recovered here is exact even for a subnormal."
+  (if (zerop x)
+      0
+    (let ((v (abs x)))
+      (while (>= v 2.0) (setq v (/ v 2.0)))
+      (while (< v 1.0) (setq v (* v 2.0)))
+      (let ((sig (truncate (* v (expt 2.0 52)))))
+        (while (zerop (logand sig 1))
+          (setq sig (ash sig -1)))
+        (tl--bit-length sig)))))
+
+(defun tl--decimal-significant-digits (s)
+  "Return the number of significant digits in the decimal string S.
+Leading and trailing zeroes do not count, and neither does an exponent,
+which is R6RS's count for the minimum-digit rule."
+  (let* ((body (if (string-match "[eE]" s)
+                   (substring s 0 (string-match "[eE]" s))
+                 s))
+         (ds (replace-regexp-in-string "[^0-9]" "" body)))
+    (setq ds (replace-regexp-in-string "\\`0+" "" ds))
+    (setq ds (replace-regexp-in-string "0+\\'" "" ds))
+    (length ds)))
+
+(defun tl--decimal-candidate (m q exponentp)
+  "Render M times ten to the Q in external notation.
+EXPONENTP selects scientific notation, matching the spelling of the
+value's ordinary shortest representation; otherwise the rendering is
+positional and keeps a decimal point, as R6RS asks of an inexact
+decimal result."
+  (if exponentp
+      (let* ((s (number-to-string m))
+             (n (length s))
+             (e (+ q n -1)))
+        (concat (substring s 0 1)
+                (when (> n 1) (concat "." (substring s 1)))
+                "e" (number-to-string e)))
+    (let ((s (tl-bigfloat->string (list 'float m q))))
+      (if (string-match-p "\\." s) s (concat s ".0")))))
+
+(defun tl--strip-decimal-zeroes (m q)
+  "Strip trailing decimal zeroes from M, folding them into Q.
+Return the pair `(M . Q)'."
+  (while (zerop (mod m 10))
+    (setq m (/ m 10) q (1+ q)))
+  (cons m q))
+
+(defun tl--shortest-decimal-with-precision (x p)
+  "Return the shortest decimal string which, read with `|P', is X.
+X is a finite non-zero double and P is at least its actual significand
+width.  R6RS requires the fewest significant decimal digits that make
+the round trip work, so this searches the bracketing P-digit decimals
+from one digit upwards, verifying each with the reader itself."
+  (let* ((neg (< x 0))
+         (bare (tl--double->string-bare x))
+         (exponentp (and (string-match-p "[eE]" bare) t))
+         (kmax (tl--decimal-significant-digits bare))
+         (bf (tl--double->bigfloat (abs x)))
+         (m (nth 1 bf))
+         (e (nth 2 bf))
+         (digits (number-to-string m))
+         (len (length digits))
+         (found nil)
+         (k 1))
+    (while (and (not found) (<= k kmax) (<= k len))
+      (let* ((q (+ e (- len k)))
+             (prefix (string-to-number (substring digits 0 k)))
+             ;; The two k-digit decimals that bracket X.  A rounding
+             ;; cell can be asymmetric at a binade boundary, so both
+             ;; sides are worth checking.
+             (hi (tl--strip-decimal-zeroes (1+ prefix) q))
+             (lo (tl--strip-decimal-zeroes prefix q)))
+        (dolist (cand (list hi lo))
+          (unless found
+            (let* ((body (tl--decimal-candidate (car cand) (cdr cand)
+                                                exponentp))
+                   (s (concat (if neg "-" "") body
+                              "|" (number-to-string p))))
+              (when (eql (termlisp--string->number s 10) x)
+                (setq found s))))))
+      (setq k (1+ k)))
+    (or found
+        ;; The ordinary shortest spelling always reads back, because P
+        ;; is at least X's actual significand width.
+        (concat bare "|" (number-to-string p)))))
+
+(defun tl--double->string-with-precision (x precision)
+  "Render the finite double X in base ten with an explicit width.
+The width is the least p at least PRECISION for which the printed
+string reads back as X, as R6RS specifies; a normal double may need
+fewer than 53 bits (0.5 needs one), and zero needs none.  When the
+width is below double precision the decimal digits are shortened to
+the fewest that still round-trip."
+  (if (or (isnan x) (= (abs x) 1.0e+INF))
+      (tl--double->string-bare x)
+    (let ((p (max precision (tl--double-actual-significand-width x))))
+      (if (or (zerop x) (>= p 53))
+          (concat (tl--double->string-bare x)
+                  "|" (number-to-string p))
+        (tl--shortest-decimal-with-precision x p)))))
 
 (defun tl-bigfloat (x prec)
   "Return X as a Calc bigfloat rounded to PREC significant digits.
@@ -872,11 +1007,17 @@ expansion that reads back as X.  An integral value carries a trailing
                 (body (if (tl--power-of-two-radix-p radix)
                           (tl--fraction->positional n d radix)
                         (let ((km (tl--fraction->shortest-positional n d radix)))
-                          (tl--positional-string (cdr km) (car km) radix)))))
-           (concat (if neg "-" "") body)))))
+                          (tl--positional-string (cdr km) (car km) radix))))
+                (m (tl--double-significand-width x)))
+           (concat (if neg "-" "") body
+                   (if (and (> m 0) (< m 53))
+                       (concat "|" (number-to-string m))
+                     ""))))))
 
-(defun tl--real->string (x &optional radix)
-  "Render the real number X in R6RS notation, optionally in base RADIX."
+(defun tl--real->string (x &optional radix precision)
+  "Render the real number X in R6RS notation, optionally in base RADIX.
+When PRECISION is non-nil, an inexact real spells an explicit mantissa
+width of at least PRECISION, as `number->string' does."
   (setq radix (or radix 10))
   (cond ((integerp x) (tl--int->radix x radix))
         ((tl-fraction-p x)
@@ -886,8 +1027,14 @@ expansion that reads back as X.  An integral value carries a trailing
                    "/" (tl--int->radix (nth 2 x) radix))))
         ((tl-bigfloat-p x)
          ;; A bigfloat is a decimal value; base ten is its own spelling.
-         (tl-bigfloat->string x))
-        ((floatp x) (tl--double->radix x radix))
+         (let ((s (tl-bigfloat->string x)))
+           (if precision
+               (concat s "|" (number-to-string precision))
+             s)))
+        ((floatp x)
+         (if precision
+             (tl--double->string-with-precision x precision)
+           (tl--double->radix x radix)))
         (t (format "%S" x))))
 
 (defun tl--imag-suffix (s)
@@ -898,24 +1045,25 @@ expansion that reads back as X.  An integral value carries a trailing
          (concat s "i"))
         (t (concat "+" s "i"))))
 
-(defun tl-complex->string (x &optional radix)
+(defun tl-complex->string (x &optional radix precision)
   "Render the complex number X in R6RS notation, optionally in base RADIX.
 A non-zero imaginary part is written with `i', a unit part as `+i' or
-`-i', and an exact-zero imaginary part leaves the real value alone."
+`-i', and an exact-zero imaginary part leaves the real value alone.
+PRECISION, when given, adds a mantissa width to every inexact part."
   (setq radix (or radix 10))
   (let ((re (nth 1 x))
         (im (nth 2 x)))
     (cond
-     ((tl--exact-zero-p im) (tl--real->string re radix))
+     ((tl--exact-zero-p im) (tl--real->string re radix precision))
      ((tl--exact-zero-p re)
-      (let ((s (tl--real->string im radix)))
+      (let ((s (tl--real->string im radix precision)))
         (cond ((equal s "1") "+i")
               ((equal s "-1") "-i")
               ((string-prefix-p "-" s) (concat "0" s "i"))
               (t (concat "0+" s "i")))))
      (t
-      (concat (tl--real->string re radix)
-              (tl--imag-suffix (tl--real->string im radix)))))))
+      (concat (tl--real->string re radix precision)
+              (tl--imag-suffix (tl--real->string im radix precision)))))))
 
 (add-to-list 'tl-value-printers (cons #'tl-fraction-p #'tl--real->string))
 (add-to-list 'tl-value-printers (cons #'tl-complex-p #'tl-complex->string))
@@ -1507,18 +1655,34 @@ is returned as a `Cons' chain `(Cons ROOT (Cons REMAINDER Nil))'."
         (setq n (/ n radix)))
       (concat (if neg "-" "") (apply #'string digits)))))
 
-(defun tl-num-number->string (x &optional radix)
-  "Render the number X as a string, optionally in base RADIX."
+(defun tl-num-number->string (x &optional radix precision)
+  "Render the number X as a string, optionally in base RADIX.
+When PRECISION is given, X must be inexact, RADIX must be ten, and each
+inexact real part spells an explicit mantissa width, as R6RS's
+three-argument `number->string' requires."
   (setq radix (or radix 10))
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (signal 'termlisp-eval-error
             (list (format "Radix must be an integer from 2 to 36, got %S"
                           radix))))
-  (cond ((tl-complex-p x) (tl-complex->string x radix))
-        ((tl-fraction-p x) (tl--real->string x radix))
-        ((tl-bigfloat-p x) (tl-bigfloat->string x))
+  (when precision
+    (unless (and (integerp precision) (> precision 0))
+      (signal 'termlisp-eval-error
+              (list (format "Precision must be a positive exact integer, got %S"
+                            precision))))
+    (unless (= radix 10)
+      (signal 'termlisp-eval-error
+              (list (format "A precision is specified and radix %d is not 10"
+                            radix))))
+    (unless (tl-num-inexact-p x)
+      (signal 'termlisp-eval-error
+              (list (format "A precision is specified and %S is not inexact"
+                            x)))))
+  (cond ((tl-complex-p x) (tl-complex->string x radix precision))
+        ((tl-fraction-p x) (tl--real->string x radix precision))
+        ((tl-bigfloat-p x) (tl--real->string x radix precision))
         ((integerp x) (tl--int->radix x radix))
-        ((floatp x) (tl--real->string x radix))
+        ((floatp x) (tl--real->string x radix precision))
         (t (signal 'termlisp-type-error
                    (list (format "number->string expects a number, got %S"
                                  x))))))
@@ -1955,11 +2119,11 @@ NAME names the caller."
 (tl-register-builtin
  'number->string
  (lambda (args)
-   (unless (memq (length args) '(1 2))
+   (unless (memq (length args) '(1 2 3))
      (signal 'termlisp-type-error
-             (list (format "number->string expects 1 or 2 arguments, got %d"
+             (list (format "number->string expects 1 to 3 arguments, got %d"
                            (length args)))))
-   (tl-num-number->string (nth 0 args) (nth 1 args))))
+   (tl-num-number->string (nth 0 args) (nth 1 args) (nth 2 args))))
 (tl-register-builtin
  'string->number
  (lambda (args)
