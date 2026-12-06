@@ -674,6 +674,39 @@ whole program."
 (let ((a (tl-fresh-tvar)))
   (tl-register-builtin-type 'expt
     (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a)))))
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(rationalize))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a))))))
+;; `sqrt', `exp', `log', `sin', `cos' and `tan' already carry the
+;; `Int -> Int' scheme registered above.  `asin', `acos' and `atan' join
+;; them with the same fixed scheme: numeric literals infer as `Int', and
+;; `(cos True)' must fail the type check rather than reach the runtime.
+(dolist (n '(asin acos atan))
+  (tl-register-builtin-type n
+    (tl-tscheme nil (tl-tarrow (tl-tint) (tl-tint)))))
+(let ((a (tl-fresh-tvar)) (l (tl-fresh-tvar)))
+  (tl-register-builtin-type 'exact-integer-sqrt
+    (tl-tscheme (list a l) (tl-tarrow a l))))
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(floor-div div0))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a))))))
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(mod0))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a))))))
+(let ((a (tl-fresh-tvar)) (l (tl-fresh-tvar)))
+  (dolist (n '(div-and-mod div0-and-mod0))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a l) (tl-tarrow a (tl-tarrow a l))))))
+(let ((a (tl-fresh-tvar)))
+  (tl-register-builtin-type 'tl-lcm
+    (tl-tscheme (list a) (tl-tarrow a (tl-tarrow a a)))))
+(let ((a (tl-fresh-tvar)))
+  (dolist (n '(real-valued? rational-valued? integer-valued?))
+    (tl-register-builtin-type n
+      (tl-tscheme (list a) (tl-tarrow a (tl-tbool))))))
 (tl-register-builtin-type 'truncate
   (tl-tscheme nil (tl-tarrow (tl-tint) (tl-tint))))
 (dolist (n '(quotient remainder modulo))
