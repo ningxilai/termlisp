@@ -1274,6 +1274,17 @@ a ground method call resolves a concrete instance dictionary."
   (should (equal (tl-bigfloat->string '(float 1 -4)) "1e-4"))
   (should (equal (tl-bigfloat->string '(float 1 -3)) "0.001")))
 
+(ert-deftest tl-numeric-shortest-radix-carries ()
+  "A shortest expansion may carry into the next power of the radix.
+The smallest subnormal sits close enough below that power for Dragon4
+to move the exponent up, which is the representation Chez prints."
+  (should (equal (tl--fraction->shortest-radix 1 (expt 2 1074) 14 5e-324)
+                 '("1" . -282)))
+  (should (equal (tl--fraction->shortest-radix 1 (expt 2 1074) 29 5e-324)
+                 '("1" . -221)))
+  (should (equal (tl--fraction->shortest-radix 1 (expt 2 1074) 34 5e-324)
+                 '("1" . -211))))
+
 (ert-deftest tl-numeric-bigfloat-arithmetic ()
   "Tower arithmetic is exact end to end.
 An inexact quotient carries the working precision and `quo' truncates
