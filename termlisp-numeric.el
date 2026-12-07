@@ -1025,6 +1025,15 @@ exact value is N/D."
   (let* ((e (tl--radix-exponent n d radix))
          (k 1)
          (found nil))
+    ;; Dragon4 moves the exponent up when X's rounding interval reaches
+    ;; the next power of the radix; the one-digit result is then that
+    ;; power, and Chez prefers it to the truncation just below it.  This
+    ;; happens for the smallest subnormals, where half an ulp is a large
+    ;; fraction of X, so try `1' at E+1 first and let the reader decide.
+    (let ((parsed (termlisp--string->number
+                   (tl--radix-candidate-string 1 (1+ e) radix) radix)))
+      (when (and (floatp parsed) (= parsed x))
+        (setq found (cons "1" (1+ e)))))
     (while (and (not found) (<= k 1200))
       (let* ((shift (- (1+ e) k))
              (num (if (>= shift 0)
