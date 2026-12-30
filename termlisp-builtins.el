@@ -146,6 +146,76 @@ left alone."
 (tl-register-builtin '>=
   (lambda (args) (tl-check-numbers args '>=) (tl-bool (>= (nth 0 args) (nth 1 args)))))
 
+(tl-register-builtin 'make-tuple
+  (lambda (args)
+    ;; `{a b c}' desugars to `(make-tuple a b c)'; args are already forced
+    ;; thunk values, so a vector copy is an immutable tuple value.
+    (vconcat args)))
+
+(tl-register-builtin 'tuple-ref
+  (lambda (args)
+    (unless (= (length args) 2)
+      (signal 'termlisp-type-error
+              (list (format "tuple-ref expects 2 arguments, got %d"
+                            (length args)))))
+    (let ((v (car args)) (i (cadr args)))
+      (unless (vectorp v)
+        (signal 'termlisp-type-error
+                (list (format "tuple-ref expects a tuple, got %s"
+                              (tl-value->message v)))))
+      (unless (and (integerp i) (>= i 0) (< i (length v)))
+        (signal 'termlisp-eval-error
+                (list (format "tuple-ref index %d out of bounds" i))))
+      (aref v i))))
+
+(tl-register-builtin 'tuple-size
+  (lambda (args)
+    (unless (= (length args) 1)
+      (signal 'termlisp-type-error
+              (list (format "tuple-size expects 1 argument, got %d"
+                            (length args)))))
+    (let ((v (car args)))
+      (unless (vectorp v)
+        (signal 'termlisp-type-error
+                (list (format "tuple-size expects a tuple, got %s"
+                              (tl-value->message v)))))
+      (length v))))
+
+(tl-register-builtin 'tuple->list
+                     (lambda (args)
+                       (unless (= (length args) 1)
+                         (signal 'termlisp-type-error
+                                 (list (format "tuple->list expects 1 argument, got %d"
+                                               (length args)))))
+                       (let ((v (car args)))
+                         (unless (vectorp v)
+                           (signal 'termlisp-type-error
+                                   (list (format "tuple->list expects a tuple, got %s"
+                                                 (tl-value->message v)))))
+                         (let ((r 'Nil))
+                           (dolist (x (cl-coerce v 'list) r)
+                             (setq r (list 'Cons x r)))))))
+
+(tl-register-builtin 'list->tuple
+  (lambda (args)
+    (unless (= (length args) 1)
+      (signal 'termlisp-type-error
+              (list (format "list->tuple expects 1 argument, got %d"
+                            (length args)))))
+    (let ((l (car args)))
+      (unless (and (consp l) (or (eq l 'Nil) (eq (car-safe l) 'Cons)))
+        (signal 'termlisp-type-error
+                (list (format "list->tuple expects a List, got %s"
+                              (tl-value->message l)))))
+      (let ((xs nil) (cur l))
+        (while (and (consp cur) (eq (car cur) 'Cons))
+          (push (tl-force-or-identity (nth 1 cur)) xs)
+          (setq cur (tl-force-or-identity (nth 2 cur))))
+        (unless (eq cur 'Nil)
+          (signal 'termlisp-type-error
+                  (list "list->tuple expects a proper List")))
+        (vconcat (nreverse xs))))))
+
 (tl-register-builtin '/
   (lambda (args)
     (tl-check-numbers args '/)

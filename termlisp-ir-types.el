@@ -214,6 +214,15 @@ variable that is deliberately being used at several."
                          (tl-apply-bindings (car re) b) b)))
     (cons (tl-apply-bindings (car rt) b) b)))
 
+(defun tl-infer-ir-%guard (env expr)
+  "Type `(%guard TEST BODY)' as BODY's type.
+TEST is expected to be Bool and carries no type information of its own;
+BODY's type is the guard's.  This mirrors `tl-emit--guard-test'
+/`tl-emit--strip-guard' and the builtin `%guard' in `termlisp-builtins'."
+  (let* ((b (tl-ir-expect env nil (nth 1 expr) (tl-tbool)))
+         (r (tl-infer (tl-zonk-env env b) (nth 2 expr))))
+    (cons (tl-apply-bindings (car r) b) (cdr r))))
+
 (defun tl-infer-ir-Catch (env expr)
   (tl-infer env (nth 2 expr)))
 
@@ -295,6 +304,47 @@ variable that is deliberately being used at several."
 
 (defun tl-infer-ir-UnionCase (_env _expr)
   (cons (tl-tbool) nil))
+
+(defun tl-tvar-list (n)
+  "Return N fresh type variables."
+  (cl-loop for i below n collect (tl-fresh-tvar)))
+
+(defun tl-infer-ir-Tuple (env expr)
+  "Type `(tuple T...)' as `(Tuple T1 ... TN)'."
+  (let ((b nil) (tys nil))
+    (dolist (e (cdr expr))
+      (let ((r (tl-infer (tl-zonk-env env b) e)))
+        (setq b (tl-compose-bindings b (cdr r)))
+        (push (tl-apply-bindings (car r) b) tys)))
+    (cons (tl-tcon 'Tuple (nreverse tys)) b)))
+
+(defun tl-infer-ir-TupleRef (env expr)
+  "Type `(tuple-ref TUPLE I)' as the I-th field type."
+  (let* ((rt (tl-infer env (nth 1 expr)))
+         (b (cdr rt))
+         (tty (tl-apply-bindings (car rt) b)))
+    (cond
+     ((and (tl-tcon-p tty) (eq (tl-tcon-name tty) 'Tuple))
+      (let ((n (nth 2 expr)))
+        (if (and (integerp n) (>= n 0) (< n (length (tl-tcon-args tty))))
+            (cons (nth n (tl-tcon-args tty)) b)
+          (cons (tl-fresh-tvar) b))))
+     (t (cons (tl-fresh-tvar) b)))))
+
+(defun tl-infer-ir-TupleSize (env expr)
+  "Type `(tuple-size TUPLE)' as `Int'."
+  (let ((r (tl-infer env (nth 1 expr))))
+    (declare (ignore (car r)))
+    (cons (tl-tint) (cdr r))))
+
+(defun tl-infer-ir-make-tuple (env expr)
+  "Type `(make-tupl T...)' as `(Tuple T1 ... TN)'."
+  (let ((b nil) (tys nil))
+    (dolist (e (cdr expr))
+      (let ((r (tl-infer (tl-zonk-env env b) e)))
+        (setq b (tl-compose-bindings b (cdr r)))
+        (push (tl-apply-bindings (car r) b) tys)))
+    (cons (tl-tcon 'Tuple (nreverse tys)) b)))
 
 (defun tl-infer-ir-NewArray (env expr)
   (let* ((b (tl-ir-expect env nil (nth 1 expr) (tl-tint)))
@@ -476,6 +526,11 @@ whole program."
 (tl-ir-register 'funcall #'tl-infer-ir-funcall)
 (tl-ir-register 'ApplyTuple #'tl-infer-ir-ApplyTuple)
 (tl-ir-register '- #'tl-infer-ir-minus)
+(tl-ir-register 'make-tuple #'tl-infer-ir-make-tuple)
+(tl-ir-register 'tuple #'tl-infer-ir-Tuple)
+(tl-ir-register 'tuple-ref #'tl-infer-ir-TupleRef)
+(tl-ir-register 'tuple-size #'tl-infer-ir-TupleSize)
+(tl-ir-register '%guard #'tl-infer-ir-%guard)
 
 ;; Constructor and primitive schemes.
 (let ((a (tl-fresh-tvar)))
@@ -751,7 +806,7 @@ whole program."
 
 (defconst tl-ir-value-type-names
   '(Int Rational Real Complex Number DoubleFloat
-    Bool Char String List Unit -> Record Union)
+    Bool Char String List Unit Tuple -> Record Union)
   "Type constructors whose values are immutable, substitutable values.
 A `Record'/`Union' is value-like here (its fields are extracted, not
 aliased); reference/handle types are the complement.")

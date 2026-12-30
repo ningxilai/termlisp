@@ -621,6 +621,20 @@
 (macro (when 'False body) `Unit)
 (macro (when test body) `(if ,test ,body Unit))
 
+;; Tuples: fixed-size heterogeneous immutable vectors, read as {a b c}
+;; and written internally as `(tuple ...)'.  The type constructor is
+;; `Tuple', so a pair of an Int and a String is `(Tuple Int String)'.
+;; `tuple-size' works on any tuple; `tuple-ref' is indexed by position
+;; and its result type is inferred per call site from the tuple's type,
+;; so no single scheme can spell it precisely -- it is left to the
+;; builtin type rule instead of a written signature.
+
+(: tuple-size (-> (Tuple a) Int))
+
+(define (tuple-first t) (tuple-ref t 0))
+(define (tuple-second t) (tuple-ref t 1))
+(define (tuple-third t) (tuple-ref t 2))
+
 ;; Idris2-flavoured syntax.  `case' itself is a form of the evaluator and
 ;; the checker, not a macro -- see the README -- because its alternatives
 ;; are patterns rather than expressions.  The rest are macros:

@@ -52,8 +52,18 @@
 (ert-deftest tl-reader-refuses-host-syntax ()
   "Vectors, records, labels and characters are not term-lisp syntax."
   (dolist (src '("#(1 2)" "#s(hash-table)" "#:uninterned" "#1=(a b)"
-                 "#. (1+ 2)" "[1 2]" "{1 2}" "(a]"))
+                 "#. (1+ 2)" "[1 2]" "(a]"))
     (should-error (termlisp-parse src) :type 'termlisp-parse-error)))
+
+(ert-deftest tl-reader-tuple-syntax ()
+  "Braces read as an immutable tuple `(tuple ...)', empty braces give nil."
+  (should (equal (termlisp-parse "{1 2 3}")
+                 '((tuple 1 2 3))))
+  (should (equal (termlisp-parse "{}")
+                 '((tuple))))
+  (should (equal (termlisp-parse "{x (+ 1 2) \"s\"}")
+                 '((tuple x (+ 1 2) "s"))))
+  (should-not (termlisp-read-complete-p "{1 2")))
 
 (ert-deftest tl-reader-reports-position ()
   "A parse error names the line and column it happened at."

@@ -1238,8 +1238,30 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                   ;; whose environment is only its parameters.
                   (setq control (car step)
                         cenv (append (cadr step) cenv))))
-               ((eq head 'list)
-                (setq control (tl-desugar-list control)))
+                ((eq head 'list)
+                 (setq control (tl-desugar-list control)))
+                ((eq head 'tuple)
+                 ;; `{a b c}' reads as `(tuple a b c)' and evaluates to an
+                 ;; immutable vector.  Desugar to a `make-tuple' call so the
+                 ;; builtin machinery forces each element and builds the
+                 ;; vector, exactly as `list' desugars to nested `Cons'.
+                 (setq control (cons 'make-tuple args)))
+               ((eq head '%guard)
+                ;; `%guard TEST BODY' is Aldor-lowering syntax for a
+                ;; parameter type guard.  TEST is forced first; when it
+                ;; answers True the body is evaluated, otherwise the call
+                ;; has no applicable clause.  The builtin `%guard' in
+                ;; `termlisp-builtins' is the runtime backing for the
+                ;; same shape, so a first-class mention of it still runs
+                ;; through `tl-call-builtin' and agrees here.
+                (unless (and (consp args) (= (length args) 2))
+                  (signal 'termlisp-eval-error
+                          '("%guard expects exactly two arguments")))
+                (let ((tk (tl-make-thunk (car args) cenv)))
+                  (push (list '%guard (cadr args) cenv) kont)
+                  (setq cenv (tl-thunk-env tk)
+                        control (tl-thunk-expr tk)
+                        mode 'eval)))
                ((eq head 'reduce)
                 (unless (and (consp args) (null (cdr args)))
                   (signal 'termlisp-eval-error
@@ -1329,7 +1351,13 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                (let ((tk (cadr frame)))
                  (setf (tl-thunk-value tk) value)
                  (setf (tl-thunk-forced-p tk) t)
-                 (setf (tl-thunk-busy-p tk) nil)))
+                (setf (tl-thunk-busy-p tk) nil)))
+               ('%guard
+                (let ((body (nth 1 frame)) (cenv (nth 2 frame)))
+                  (if (tl-true-value-p value)
+                      (setq control body cenv cenv mode 'eval)
+                    (signal 'termlisp-eval-error
+                            '("guard failed")))))
               ('builtin
                (let* ((fn (nth 1 frame))
                       (collected (cons value (nth 2 frame)))

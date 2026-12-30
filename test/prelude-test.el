@@ -2058,5 +2058,17 @@ file called NAME."
 (tl-test-eval tl-assert-total-is-erased "(assert_total 8)" "8")
 (tl-test-eval tl-assert-smaller-is-erased "(assert_smaller 1 9)" "9")
 
+;; Tuples: fixed-size heterogeneous immutable values, read as {a b c}.
+(tl-test-eval tl-tuple-reads "{1 2 3}" "[1 2 3]")
+(tl-test-eval tl-tuple-empty "{}" "[]")
+(tl-test-eval tl-tuple-size "(tuple-size {10 20 30})" "3" '(:type-check t))
+(tl-test-eval tl-tuple-ref "(tuple-ref {10 20 30} 1)" "20" '(:type-check t))
+(tl-test-eval tl-tuple-first "(tuple-first {10 20 30})" "10" '(:type-check t))
+(tl-test-eval tl-tuple-second "(tuple-second {10 20 30})" "20" '(:type-check t))
+(tl-test-eval tl-tuple-third "(tuple-third {10 20 30})" "30" '(:type-check t))
+(tl-test-eval tl-tuple->list "(tuple->list {10 20 30})" "(Cons 30 (Cons 20 (Cons 10 Nil)))")
+(tl-test-eval tl-list->tuple "(list->tuple (Cons 1 (Cons 2 Nil)))" "[1 2]")
+(tl-test-eval tl-tuple-heterogeneous "{1 \"s\" True}" "[1 s True]")
+
 (provide 'prelude-test)
 ;;; prelude-test.el ends here
