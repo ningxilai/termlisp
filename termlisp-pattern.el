@@ -152,6 +152,10 @@ nullary constructor pattern instead of a variable."
     (cons 'or (mapcar (lambda (p) (tl-pattern-parse p constructor-p)) (cdr pat))))
    ((and (consp pat) (eq (car pat) 'and))
     (cons 'and (mapcar (lambda (p) (tl-pattern-parse p constructor-p)) (cdr pat))))
+   ;; LFE-style tuple pattern: `(tuple PAT...)` matches a vector of equal
+   ;; arity, binding each position by its subpattern.
+   ((and (consp pat) (eq (car pat) 'tuple))
+    (cons 'tuple (mapcar (lambda (p) (tl-pattern-parse p constructor-p)) (cdr pat))))
    ((consp pat)
     (cons 'con (cons (car pat)
                      (mapcar (lambda (p) (tl-pattern-parse p constructor-p)) (cdr pat)))))
@@ -204,9 +208,18 @@ Return `(ok . bindings)'.  CTX provides force/lit-eval/guard-eval/lambda-value."
        (cond
         ((null subpats)
          (when (eq v name) (cons t bindings)))
-        ((and (consp v) (eq (car v) name))
-         (tl-match-seq subpats (cdr v) bindings ctx))
-        (t nil))))
+       ((and (consp v) (eq (car v) name))
+        (tl-match-seq subpats (cdr v) bindings ctx))
+       (t nil))))
+     ('tuple
+      ;; LFE-style tuple pattern: match a vector of equal arity, position
+      ;; by position.  The value is already forced to WHNF by the driver.
+      (let* ((subpats (cdr pat))
+             (v (funcall (tl-match-ctx-force ctx) value)))
+        (cond
+         ((and (vectorp v) (= (length v) (length subpats)))
+          (tl-match-seq subpats v bindings ctx))
+         (t nil))))
     ('lam
      (cons t (cons (cons (cdr pat)
                          (funcall (tl-match-ctx-lambda-value ctx) value))

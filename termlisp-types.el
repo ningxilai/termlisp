@@ -1987,6 +1987,27 @@ Return `(LOCAL-BINDINGS . SUBST)'."
                     bs (tl-compose-bindings bs (cdr r))))
             (setq subs (cdr subs) arg-types (cdr arg-types)))
           (cons binds bs)))))
+   ;; LFE-style tuple pattern: `(tuple PAT...)` matches a `(Tuple T1 ... TN)`
+   ;; type, binding each position by its subpattern at the corresponding field type.
+   ((and (consp pat) (eq (car pat) 'tuple))
+    (let* ((subs (cdr pat))
+           (expected (tl-type-deref expected)))
+      (cond
+       ((and (tl-tcon-p expected)
+             (eq (tl-tcon-name expected) 'Tuple)
+             (= (length (tl-tcon-args expected)) (length subs)))
+        (let ((arg-types (tl-tcon-args expected))
+              (bs nil)
+              (binds nil))
+          (while subs
+            (let ((r (tl-infer-pattern env (car subs) (car arg-types))))
+              (setq binds (append (car r) binds)
+                    bs (tl-compose-bindings bs (cdr r))))
+            (setq subs (cdr subs) arg-types (cdr arg-types)))
+          (cons binds bs)))
+       (t
+        (signal 'termlisp-type-error
+                (list (format "Tuple pattern arity mismatch with type %S" expected)))))))
    (t (signal 'termlisp-type-error (list (format "Bad pattern: %S" pat))))))
 
 (defun tl-pattern-bound-names (env pat)
@@ -2001,6 +2022,11 @@ the same reading `tl-infer-pattern' gives the pattern."
     (list (cadr pat)))
    ((and (consp pat) (eq (car pat) 'guard))
     (tl-pattern-bound-names env (cadr pat)))
+   ;; LFE-style tuple pattern: bind names from each subpattern.
+   ((and (consp pat) (eq (car pat) 'tuple))
+    (delete-dups
+     (apply #'append
+            (mapcar (lambda (p) (tl-pattern-bound-names env p)) (cdr pat)))))
    ((and (consp pat) (memq (car pat) '(or and)))
     (delete-dups
      (apply #'append
